@@ -77,6 +77,12 @@ pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_se
 
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptDelivery {
+    Sent,
+    Queued,
+}
+
 pub(super) struct ThreadRecovery {
     pub session_id: acp_v2::SessionId,
     pub work_dirs: Option<PathList>,
@@ -2414,6 +2420,35 @@ impl ThreadView {
         });
 
         self.send_content(contents_task, false, window, cx);
+    }
+
+    pub(crate) fn send_or_queue_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PromptDelivery {
+        let blocks = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt))];
+        let is_busy =
+            self.thread.read(cx).status() == ThreadStatus::Generating || self.is_loading_contents;
+        if is_busy {
+            cx.emit(AcpThreadViewEvent::Interacted);
+            self.add_to_queue(blocks, Vec::new(), window, cx);
+            PromptDelivery::Queued
+        } else {
+            self.thread_error.take();
+            self.thread_feedback.clear();
+            self.editing_message.take();
+            self.message_queue.resume();
+            cx.emit(AcpThreadViewEvent::Interacted);
+            self.send_content(
+                Task::ready(Ok(Some((blocks, Vec::new())))),
+                false,
+                window,
+                cx,
+            );
+            PromptDelivery::Sent
+        }
     }
 
     pub fn send_content(

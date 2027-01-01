@@ -15,6 +15,7 @@ mod entry_view_state;
 mod external_source_prompt;
 mod inline_assistant;
 mod inline_prompt_editor;
+mod mcp_service;
 mod mention_set;
 mod message_editor;
 mod mode_selector;
@@ -586,6 +587,7 @@ impl Agent {
 }
 
 /// Content to initialize new external agent with.
+#[derive(Clone)]
 pub enum AgentInitialContent {
     ThreadSummary {
         session_id: acp_v2::SessionId,

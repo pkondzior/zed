@@ -39,6 +39,15 @@ use task::SpawnInTerminal;
 use util::ResultExt as _;
 use util::path_list::PathList;
 
+fn v2_mcp_server_name(server: &acp::McpServer) -> &str {
+    match server {
+        acp::McpServer::Stdio(server) => &server.name,
+        acp::McpServer::Http(server) => &server.name,
+        acp::McpServer::Acp(server) => &server.name,
+        _ => "",
+    }
+}
+
 fn is_connection_closed(connection: &V2ConnectionTo<Agent>) -> bool {
     connection.is_incoming_closed() || connection.termination().is_some()
 }
@@ -203,6 +212,8 @@ pub struct AcpV2Connection {
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     request_elicitations: Entity<ElicitationStore>,
+    mcp_server: Option<crate::AcpMcpServer>,
+    mcp_session_routes: super::McpSessionRoutes,
     debug_log: AcpDebugLog,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
@@ -232,6 +243,7 @@ impl AcpV2Connection {
         project: Entity<Project>,
         command: ResolvedAgentServerCommand,
         agent_server_store: WeakEntity<AgentServerStore>,
+        mcp_server: Option<crate::AcpMcpServer>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
         let ResolvedAgentServerCommand {
@@ -281,6 +293,7 @@ impl AcpV2Connection {
                         runtime,
                         drain: Some(drain_sender),
                     }),
+                    mcp_server,
                     &mut cx,
                 )
                 .await
@@ -322,6 +335,7 @@ impl AcpV2Connection {
         info: acp::Implementation,
         debug_log: AcpDebugLog,
         startup: Option<StdioStartup>,
+        mcp_server: Option<crate::AcpMcpServer>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
         let (runtime, child, stderr_task, drain_sender) = match startup {
@@ -344,6 +358,7 @@ impl AcpV2Connection {
         let auth_status = cx
             .update(|cx| cx.has_flag::<AcpBetaFeatureFlag>())
             .then(ConnectionAuthStatus::new);
+        let mcp_session_routes = super::McpSessionRoutes::default();
         let context = ClientContext {
             auth_status: auth_status.as_ref().map(Rc::downgrade).unwrap_or_default(),
             sessions: sessions.clone(),
@@ -352,6 +367,9 @@ impl AcpV2Connection {
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: Some(RefCell::new(Default::default())),
             accepts_subagent_updates: true,
+            mcp_server: mcp_server.clone(),
+            mcp_session_routes: mcp_session_routes.clone(),
+            active_mcp_requests: Default::default(),
         };
         let (mut client_runtime, shutdown) = runtime::ClientRuntime::new(context, cx);
         let dispatch_tx = client_runtime.sender();
@@ -463,6 +481,8 @@ impl AcpV2Connection {
             auth_status,
             agent_server_store,
             request_elicitations,
+            mcp_server,
+            mcp_session_routes,
             debug_log,
             dispatch_tx,
             sessions,
@@ -629,18 +649,11 @@ impl AcpV2Connection {
         .boxed_local()
     }
 
-    fn session_context(
-        &self,
-        configurations: Vec<(String, Arc<ContextServerConfiguration>)>,
+    fn session_directories(
+        capabilities: &acp::SessionCapabilities,
         work_dirs: &PathList,
         is_absolute: impl Fn(&std::path::Path) -> bool,
-    ) -> Result<SessionContext> {
-        let capabilities = self
-            .initialize_response
-            .capabilities
-            .session
-            .as_ref()
-            .context("This agent does not advertise session support")?;
+    ) -> Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
         let mut paths = work_dirs.ordered_paths();
         let cwd = paths
             .next()
@@ -656,6 +669,24 @@ impl AcpV2Connection {
             additional_directories.iter().all(|path| is_absolute(path)),
             "Additional directories must be absolute"
         );
+        Ok((cwd, additional_directories))
+    }
+
+    fn session_context(
+        &self,
+        configurations: Vec<(String, Arc<ContextServerConfiguration>)>,
+        work_dirs: &PathList,
+        session_id: Option<&acp::SessionId>,
+        is_absolute: impl Fn(&std::path::Path) -> bool,
+    ) -> Result<(SessionContext, Option<super::McpRouteLease>)> {
+        let capabilities = self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .context("This agent does not advertise session support")?;
+        let (cwd, additional_directories) =
+            Self::session_directories(capabilities, work_dirs, &is_absolute)?;
         let mut servers = Vec::new();
         for (name, configuration) in configurations {
             match &*configuration {
@@ -701,11 +732,43 @@ impl AcpV2Connection {
                 _ => {}
             }
         }
-        Ok(SessionContext {
-            cwd: cwd.into(),
-            additional_directories: additional_directories.into_iter().map(Into::into).collect(),
-            mcp_servers: servers,
-        })
+        let mut lease = None;
+        if capabilities
+            .mcp
+            .as_ref()
+            .is_some_and(|mcp| mcp.acp.is_some())
+            && let Some(server) = &self.mcp_server
+        {
+            let name_taken = servers
+                .iter()
+                .any(|existing| v2_mcp_server_name(existing) == server.name.as_ref());
+            if !name_taken {
+                let route_lease = match session_id {
+                    Some(session_id) => self
+                        .mcp_session_routes
+                        .register_for_session(server.server_id.as_ref(), session_id),
+                    None => self
+                        .mcp_session_routes
+                        .reserve_pending(server.server_id.as_ref()),
+                };
+                servers.push(acp::McpServer::Acp(acp::McpServerAcp::new(
+                    server.name.as_ref(),
+                    route_lease.server_id().to_string(),
+                )));
+                lease = Some(route_lease);
+            }
+        }
+        Ok((
+            SessionContext {
+                cwd: cwd.into(),
+                additional_directories: additional_directories
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                mcp_servers: servers,
+            },
+            lease,
+        ))
     }
 
     fn remove_session(&self, session_id: &acp::SessionId, thread_id: gpui::EntityId) {
@@ -718,6 +781,7 @@ impl AcpV2Connection {
             self.sessions.borrow_mut().retain(|id, session| {
                 id != session_id && session.subagent_root.as_ref() != Some(session_id)
             });
+            self.mcp_session_routes.remove_session(session_id);
         }
         let matches = self
             .session_owners
@@ -804,7 +868,6 @@ impl AcpV2Connection {
                 suppress_abort_err: false,
                 session_modes: None,
                 config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
-                default_config_task: None,
                 _release_subscription: release_subscription,
             },
         );
@@ -1029,9 +1092,10 @@ impl AcpV2Connection {
             )));
         }
         let path_style = project.read(cx).path_style(cx);
-        let context = match self.session_context(
+        let (context, mcp_route_lease) = match self.session_context(
             mcp_configurations_for_project(&project, cx),
             &work_dirs,
+            Some(&session_id),
             |path| path_style.is_absolute(path),
         ) {
             Ok(context) => context,
@@ -1099,6 +1163,9 @@ impl AcpV2Connection {
                 Ok(thread) => thread,
                 Err(error) => return Task::ready(Err(error)),
             };
+        if let Some(lease) = mcp_route_lease {
+            lease.commit();
+        }
         thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
         let replay = if replay_history {
             let replay = Rc::new(RefCell::new(super::SessionReplay::default()));
@@ -1381,9 +1448,10 @@ impl AgentConnection for AcpV2Connection {
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         let path_style = project.read(cx).path_style(cx);
-        let context = match self.session_context(
+        let (context, mcp_route_lease) = match self.session_context(
             mcp_configurations_for_project(&project, cx),
             &work_dirs,
+            None,
             |path| path_style.is_absolute(path),
         ) {
             Ok(context) => context,
@@ -1449,6 +1517,9 @@ impl AgentConnection for AcpV2Connection {
                     let thread = cx.update(|cx| {
                         this.create_session_thread(session_id.clone(), project, context, None, cx)
                     })?;
+                    if let Some(lease) = mcp_route_lease {
+                        lease.bind_new_session(session_id.clone());
+                    }
                     let result = (|| {
                         for notification in notifications {
                             // Traffic for the new session's subagents goes to their own threads,
@@ -1506,6 +1577,7 @@ impl AgentConnection for AcpV2Connection {
             let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
             let abandoned = util::defer({
                 let this = self.clone();
+                let session_id = session_id.clone();
                 let thread_id = thread.entity_id();
                 move || {
                     this.remove_session(&session_id, thread_id);
@@ -1522,6 +1594,31 @@ impl AgentConnection for AcpV2Connection {
             abandoned.abort();
             Ok(thread)
         })
+    }
+
+    fn preview_session_config_options(
+        &self,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Option<Task<Result<Vec<acp::SessionConfigOption>>>> {
+        let session_capabilities = self.initialize_response.capabilities.session.as_ref()?;
+        session_capabilities.options.as_ref()?;
+        let path_style = project.read(cx).path_style(cx);
+        let (cwd, additional_directories) =
+            match Self::session_directories(session_capabilities, &work_dirs, |path| {
+                path_style.is_absolute(path)
+            }) {
+                Ok(directories) => directories,
+                Err(error) => return Some(Task::ready(Err(error))),
+            };
+        let request =
+            acp::SessionOptionsRequest::new(cwd).additional_directories(additional_directories);
+        let response = Self::scoped_request(&self.connection, &self.dispatch_tx, request);
+        Some(
+            cx.foreground_executor()
+                .spawn(async move { Ok(response.await?.config_options) }),
+        )
     }
 
     fn supports_load_session(&self) -> bool {
@@ -1916,17 +2013,41 @@ impl acp_thread::AgentSessionFork for V2SessionFork {
                     response.session_id != source,
                     "Agent returned the source ID for the fork"
                 );
-                // Fork opens a session on the agent. The sidebar stores its ID and reopens it on selection.
-                enqueue_notification(
-                    &dispatch_tx,
-                    (response.session_id.clone(), connection),
-                    close_undelivered_session,
-                );
                 Ok(response.session_id)
             },
             cx,
         );
-        cx.foreground_executor().spawn(response)
+        cx.foreground_executor().spawn(async move {
+            let fork_session_id = response.await?;
+            // Fork opens a live session on the agent, while callers store its ID and reopen it
+            // via `session/resume`. Wait for `session/close` to settle after `ordered_request`
+            // releases its barrier so an immediate reopen cannot race with teardown, and fall back
+            // to `close_undelivered_session` if this task is dropped before the close finishes.
+            let fallback_close = util::defer({
+                let session_id = fork_session_id.clone();
+                let connection = connection.clone();
+                let dispatch_tx = dispatch_tx.clone();
+                move || {
+                    enqueue_notification(
+                        &dispatch_tx,
+                        (session_id, connection),
+                        close_undelivered_session,
+                    );
+                }
+            });
+            if let Err(error) = AcpV2Connection::scoped_request(
+                &connection,
+                &dispatch_tx,
+                acp::CloseSessionRequest::new(fork_session_id.clone()),
+            )
+            .await
+                && !is_resource_not_found(&error)
+            {
+                log::warn!("Closing forked session {fork_session_id} failed: {error:#}");
+            }
+            fallback_close.abort();
+            Ok(fork_session_id)
+        })
     }
 }
 
@@ -2240,6 +2361,10 @@ mod tests {
             acp::ListSessionsRequest,
             Responder<acp::ListSessionsResponse>,
         )>,
+        options_requests: async_channel::Receiver<(
+            acp::SessionOptionsRequest,
+            Responder<acp::SessionOptionsResponse>,
+        )>,
         fork_requests:
             async_channel::Receiver<(acp::ForkSessionRequest, Responder<acp::ForkSessionResponse>)>,
         delete_requests: async_channel::Receiver<(
@@ -2267,6 +2392,16 @@ mod tests {
             after_config: Vec<acp::SessionUpdate>,
             cx: &mut TestAppContext,
         ) -> Self {
+            Self::new_with_mcp_server(capabilities, after_new, after_config, None, cx).await
+        }
+
+        async fn new_with_mcp_server(
+            capabilities: acp::AgentCapabilities,
+            after_new: Vec<acp::SessionUpdate>,
+            after_config: Vec<acp::SessionUpdate>,
+            mcp_server: Option<crate::AcpMcpServer>,
+            cx: &mut TestAppContext,
+        ) -> Self {
             cx.update(|cx| {
                 let store = settings::SettingsStore::test(cx);
                 cx.set_global(store);
@@ -2284,6 +2419,7 @@ mod tests {
             let hold_new_responses = Arc::new(Mutex::new(false));
             let deferred_new = hold_new_responses.clone();
             let (list_sender, list_requests) = async_channel::unbounded();
+            let (options_sender, options_requests) = async_channel::unbounded();
             let (delete_sender, delete_requests) = async_channel::unbounded();
             let (fork_sender, fork_requests) = async_channel::unbounded();
             let (config_sender, config_requests) = async_channel::unbounded();
@@ -2324,6 +2460,15 @@ mod tests {
                             list_sender
                                 .try_send((request, responder))
                                 .expect("list receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: acp::SessionOptionsRequest, responder, _| {
+                            options_sender
+                                .try_send((request, responder))
+                                .expect("options receiver");
                             Ok(())
                         },
                         agent_client_protocol::on_receive_request!(),
@@ -2466,6 +2611,7 @@ mod tests {
                     acp::Implementation::new("test", "1"),
                     AcpDebugLog::default(),
                     None,
+                    mcp_server,
                     &mut cx.to_async(),
                 ),
                 cx,
@@ -2486,6 +2632,7 @@ mod tests {
                 config_replies,
                 hold_config,
                 list_requests,
+                options_requests,
                 fork_requests,
                 delete_requests,
                 closes,
@@ -4198,7 +4345,7 @@ done
 "#.into()],
                 env: None,
             }),
-            WeakEntity::new_invalid(), &mut cx.to_async(),
+            WeakEntity::new_invalid(), None, &mut cx.to_async(),
         ), cx).await.expect("stdio connection");
         let client = Rc::new(client);
         let creation = cx.update(|cx| {
@@ -4301,6 +4448,45 @@ done
             bounded(harness.closes.recv(), cx)
                 .await
                 .expect("closed sidebar-only fork"),
+            acp::SessionId::new("copied")
+        );
+    }
+
+    #[gpui::test]
+    async fn v2_fork_waits_for_close_acknowledgement_before_returning(cx: &mut TestAppContext) {
+        let source = acp::SessionId::new("source");
+        let capabilities = acp::AgentCapabilities::new()
+            .session(acp::SessionCapabilities::new().fork(acp::SessionForkCapabilities::new()));
+        let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
+        harness.defer_closes();
+
+        let fork = cx
+            .update(|cx| harness.client.fork(&source, cx))
+            .expect("agent advertised session/fork");
+        let mut task =
+            cx.update(|cx| fork.run(PathList::new(&[session_path("a")]), "Fork".into(), cx));
+        let (_fork_request, fork_responder) = bounded(harness.fork_requests.recv(), cx)
+            .await
+            .expect("fork request");
+        fork_responder
+            .respond(acp::ForkSessionResponse::new("copied"))
+            .expect("fork response");
+
+        let (close_request, close_responder) = bounded(harness.close_requests.recv(), cx)
+            .await
+            .expect("close request");
+        assert_eq!(close_request.session_id, acp::SessionId::new("copied"));
+        cx.run_until_parked();
+        assert!(
+            (&mut task).now_or_never().is_none(),
+            "fork must not resolve before session/close is acknowledged"
+        );
+
+        close_responder
+            .respond(acp::CloseSessionResponse::new())
+            .expect("close response");
+        assert_eq!(
+            bounded(task, cx).await.expect("fork succeeded"),
             acp::SessionId::new("copied")
         );
     }
@@ -6426,6 +6612,7 @@ done
                     project.clone(),
                     ResolvedAgentServerCommand::without_installation_lease(command),
                     WeakEntity::new_invalid(),
+                    None,
                     &mut cx.to_async(),
                 ),
                 cx,
@@ -6498,6 +6685,7 @@ done
                     project.clone(),
                     ResolvedAgentServerCommand::without_installation_lease(command),
                     WeakEntity::new_invalid(),
+                    None,
                     &mut cx.to_async(),
                 ),
                 cx,
@@ -6599,6 +6787,7 @@ done
                     project.clone(),
                     ResolvedAgentServerCommand::without_installation_lease(command),
                     WeakEntity::new_invalid(),
+                    None,
                     &mut cx.to_async(),
                 ),
                 cx,
@@ -7436,9 +7625,9 @@ done
             let path_style = harness
                 .project
                 .read_with(cx, |project, cx| project.path_style(cx));
-            let request = harness
+            let (request, _) = harness
                 .client
-                .session_context(configurations.clone(), &directories, |path| {
+                .session_context(configurations.clone(), &directories, None, |path| {
                     path_style.is_absolute(path)
                 })
                 .expect("build request");
@@ -7473,6 +7662,7 @@ done
                     .session_context(
                         Vec::new(),
                         &PathList::new::<std::path::PathBuf>(&[]),
+                        None,
                         |path| path_style.is_absolute(path)
                     )
                     .is_err()
@@ -7483,6 +7673,7 @@ done
                     .session_context(
                         Vec::new(),
                         &PathList::new(&[std::path::Path::new("relative")]),
+                        None,
                         |path| path_style.is_absolute(path),
                     )
                     .is_err()
@@ -7662,6 +7853,7 @@ done
                     client_transport,
                     acp::Implementation::new("client-test", "1"),
                     AcpDebugLog::default(),
+                    None,
                     None,
                     &mut cx.to_async(),
                 ),
@@ -8303,6 +8495,7 @@ done
                 acp::Implementation::new("client", "1"),
                 AcpDebugLog::default(),
                 None,
+                None,
                 &mut cx.to_async(),
             ),
             cx,
@@ -8388,6 +8581,7 @@ done
                 acp::Implementation::new("test", "1"),
                 AcpDebugLog::default(),
                 None,
+                None,
                 &mut cx.to_async(),
             ),
             cx,
@@ -8447,6 +8641,7 @@ exec sleep 60
                     env: None,
                 }),
                 WeakEntity::new_invalid(),
+                None,
                 &mut cx.to_async(),
             ),
             cx,
@@ -8520,6 +8715,7 @@ exec sleep 60
                     runtime: Rc::new(RefCell::new(None)),
                     drain: None,
                 }),
+                None,
                 &mut cx,
             )
             .await
@@ -8602,6 +8798,7 @@ exec sleep 60
                             },
                         ),
                         WeakEntity::new_invalid(),
+                        None,
                         &mut cx,
                     )
                     .await
@@ -8672,6 +8869,7 @@ done
                 project.clone(),
                 ResolvedAgentServerCommand::without_installation_lease(command),
                 WeakEntity::new_invalid(),
+                None,
                 &mut cx.to_async(),
             ),
             cx,
@@ -8715,6 +8913,7 @@ done
                 project,
                 ResolvedAgentServerCommand::without_installation_lease(command),
                 WeakEntity::new_invalid(),
+                None,
                 &mut cx.to_async(),
             ),
             cx,
@@ -8730,5 +8929,400 @@ done
         };
         assert_eq!(status.code(), Some(7));
         assert_eq!(stderr.as_deref(), Some("initialize exit stderr"));
+    }
+
+    #[gpui::test]
+    async fn v2_preview_session_config_options(cx: &mut TestAppContext) {
+        for supports_options in [false, true] {
+            let mut session_caps = acp::SessionCapabilities::new()
+                .additional_directories(acp::SessionAdditionalDirectoriesCapabilities::new());
+            if supports_options {
+                session_caps = session_caps.options(acp::SessionOptionsCapabilities::new());
+            }
+            let harness = SessionHarness::new(
+                acp::AgentCapabilities::new().session(session_caps),
+                Vec::new(),
+                Vec::new(),
+                cx,
+            )
+            .await;
+
+            let preview = cx.update(|cx| {
+                harness.client.preview_session_config_options(
+                    harness.project.clone(),
+                    PathList::new(&[session_path("a"), session_path("b")]),
+                    cx,
+                )
+            });
+            if !supports_options {
+                assert!(preview.is_none());
+            } else {
+                let preview = preview.expect("preview task");
+                let (request, responder) = bounded(harness.options_requests.recv(), cx)
+                    .await
+                    .expect("options request");
+                assert_eq!(request.cwd.0, session_path("a"));
+                assert_eq!(request.additional_directories.len(), 1);
+                let model_option = acp::SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    "claude-sonnet",
+                    vec![
+                        acp::SessionConfigSelectOption::new("claude-sonnet", "Claude Sonnet"),
+                        acp::SessionConfigSelectOption::new("claude-opus", "Claude Opus"),
+                    ],
+                )
+                .category(acp::SessionConfigOptionCategory::Model);
+                responder
+                    .respond(acp::SessionOptionsResponse::new().config_options(vec![model_option]))
+                    .expect("respond options");
+                let options = bounded(preview, cx).await.expect("preview options");
+                assert_eq!(options.len(), 1);
+                assert_eq!(options[0].config_id.0.as_ref(), "model");
+            }
+            assert!(
+                harness.new_requests.is_empty(),
+                "session/options must not create a session"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn v2_mcp_over_acp_gating_collision_routing_cancel_and_disconnect(
+        cx: &mut TestAppContext,
+    ) {
+        use agent_client_protocol::mcp_server::MCP_SERVER_UNAVAILABLE;
+
+        let mcp = super::super::test_mcp_server();
+
+        // Without mcp.acp capability, our ACP MCP server is not offered.
+        let ungated = SessionHarness::new_with_mcp_server(
+            acp::AgentCapabilities::new().session(acp::SessionCapabilities::new()),
+            Vec::new(),
+            Vec::new(),
+            Some(mcp.server.clone()),
+            cx,
+        )
+        .await;
+        let path_style = ungated
+            .project
+            .read_with(cx, |project, cx| project.path_style(cx));
+        let (ungated_context, ungated_lease) = ungated
+            .client
+            .session_context(
+                Vec::new(),
+                &PathList::new(&[session_path("a")]),
+                None,
+                |path| path_style.is_absolute(path),
+            )
+            .expect("ungated context");
+        assert!(ungated_context.mcp_servers.is_empty());
+        assert!(ungated_lease.is_none());
+
+        let capabilities = acp::AgentCapabilities::new().session(
+            acp::SessionCapabilities::new().mcp(
+                acp::McpCapabilities::new()
+                    .http(acp::McpHttpCapabilities::new())
+                    .acp(acp::McpAcpCapabilities::new()),
+            ),
+        );
+        let harness = SessionHarness::new_with_mcp_server(
+            capabilities,
+            Vec::new(),
+            Vec::new(),
+            Some(mcp.server),
+            cx,
+        )
+        .await;
+
+        // Name collision with a user HTTP server named "zed" must skip our ACP server.
+        let path_style = harness
+            .project
+            .read_with(cx, |project, cx| project.path_style(cx));
+        let (colliding, colliding_lease) = harness
+            .client
+            .session_context(
+                vec![(
+                    "zed".to_string(),
+                    Arc::new(ContextServerConfiguration::Http {
+                        url: "https://example.com/mcp".parse().expect("url"),
+                        headers: HashMap::default(),
+                        timeout: None,
+                        oauth: None,
+                    }),
+                )],
+                &PathList::new(&[session_path("a")]),
+                None,
+                |path| path_style.is_absolute(path),
+            )
+            .expect("colliding session context");
+        assert_eq!(colliding.mcp_servers.len(), 1);
+        assert!(matches!(colliding.mcp_servers[0], acp::McpServer::Http(_)));
+        assert!(colliding_lease.is_none());
+
+        // Opening sessions advertises distinct per-session server_ids bound to each SessionId.
+        harness
+            .new_responses
+            .try_send(Ok(acp::NewSessionResponse::new("v2-mcp-session-1")))
+            .expect("queue new response 1");
+        let thread_1 = bounded(harness.create(cx), cx)
+            .await
+            .expect("new_session 1");
+        let (new_request_1, _) = bounded(harness.new_requests.recv(), cx)
+            .await
+            .expect("new request 1");
+        let [acp::McpServer::Acp(server_1)] = new_request_1.mcp_servers.as_slice() else {
+            panic!("expected ACP MCP server on session 1");
+        };
+        assert_eq!(server_1.name, "zed");
+        let server_id_1 = server_1.server_id.0.to_string();
+
+        harness
+            .new_responses
+            .try_send(Ok(acp::NewSessionResponse::new("v2-mcp-session-2")))
+            .expect("queue new response 2");
+        let thread_2 = bounded(harness.create(cx), cx)
+            .await
+            .expect("new_session 2");
+        let (new_request_2, _) = bounded(harness.new_requests.recv(), cx)
+            .await
+            .expect("new request 2");
+        let [acp::McpServer::Acp(server_2)] = new_request_2.mcp_servers.as_slice() else {
+            panic!("expected ACP MCP server on session 2");
+        };
+        assert_eq!(server_2.name, "zed");
+        let server_id_2 = server_2.server_id.0.to_string();
+        assert_ne!(server_id_1, server_id_2);
+
+        // Unknown serverId, per-session routing, and converted v2 McpError passthrough.
+        let unknown_err = bounded(
+            harness
+                .agent
+                .send_request(acp::MessageMcpRequest::new("other", "req-0", "echo"))
+                .block_task(),
+            cx,
+        )
+        .await
+        .expect_err("unknown server");
+        assert_eq!(unknown_err.code, MCP_SERVER_UNAVAILABLE);
+
+        assert_eq!(
+            bounded(
+                harness
+                    .agent
+                    .send_request(acp::MessageMcpRequest::new(
+                        server_id_1.clone(),
+                        "req-1",
+                        "echo"
+                    ))
+                    .block_task(),
+                cx,
+            )
+            .await
+            .expect("echo 1"),
+            acp::MessageMcpResponse::success(json!({
+                "ok": true,
+                "sessionId": "v2-mcp-session-1",
+            }))
+        );
+        assert_eq!(
+            bounded(
+                harness
+                    .agent
+                    .send_request(acp::MessageMcpRequest::new(
+                        server_id_2.clone(),
+                        "req-1b",
+                        "echo"
+                    ))
+                    .block_task(),
+                cx,
+            )
+            .await
+            .expect("echo 2"),
+            acp::MessageMcpResponse::success(json!({
+                "ok": true,
+                "sessionId": "v2-mcp-session-2",
+            }))
+        );
+
+        // Closing session 2 evicts its per-session server_id route.
+        let close_session_id = cx.update(|cx| thread_2.read(cx).session_id().clone());
+        bounded(
+            cx.update(|cx| harness.client.clone().close_session(&close_session_id, cx)),
+            cx,
+        )
+        .await
+        .expect("close session 2");
+        drop(thread_2);
+        let evicted_err = bounded(
+            harness
+                .agent
+                .send_request(acp::MessageMcpRequest::new(
+                    server_id_2,
+                    "req-evict",
+                    "echo",
+                ))
+                .block_task(),
+            cx,
+        )
+        .await
+        .expect_err("closed session server_id must be evicted");
+        assert_eq!(evicted_err.code, MCP_SERVER_UNAVAILABLE);
+
+        assert_eq!(
+            bounded(
+                harness
+                    .agent
+                    .send_request(acp::MessageMcpRequest::new(
+                        server_id_1.clone(),
+                        "req-2",
+                        "inner_err"
+                    ))
+                    .block_task(),
+                cx,
+            )
+            .await
+            .expect("inner error"),
+            acp::MessageMcpResponse::error(
+                acp::McpError::new(-32601, "missing").data(json!({ "detail": 1 }))
+            )
+        );
+
+        // $/cancel_request drops the in-flight handler future.
+        let held = harness.agent.prepare_request(acp::MessageMcpRequest::new(
+            server_id_1.clone(),
+            "req-hold",
+            "hold",
+        ));
+        let held_cancel = held.cancellation_handle();
+        let held_task = cx.background_spawn(held.block_task());
+        mcp.hold_started.recv().await.expect("hold started");
+        held_cancel.cancel().expect("cancel");
+        assert_eq!(
+            bounded(held_task, cx).await.expect_err("cancelled").code,
+            ErrorCode::RequestCancelled
+        );
+        mcp.hold_dropped.recv().await.expect("dropped on cancel");
+
+        // Disconnect aborts in-flight MCP request via ClientDisconnectWork.
+        let held_disconnect = cx.background_spawn(
+            harness
+                .agent
+                .send_request(acp::MessageMcpRequest::new(server_id_1, "req-disc", "hold"))
+                .block_task(),
+        );
+        mcp.hold_started.recv().await.expect("second hold started");
+        drop(harness.agent);
+        drop(harness._agent_task);
+        drop(thread_1);
+        let _ = held_disconnect.await;
+        mcp.hold_dropped
+            .recv()
+            .await
+            .expect("handler aborted on disconnect");
+    }
+
+    #[gpui::test]
+    async fn v2_new_session_with_options_applies_model_and_closes_on_invalid(
+        cx: &mut TestAppContext,
+    ) {
+        let make_model_options = |current: &str| {
+            vec![
+                acp::SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    current,
+                    vec![
+                        acp::SessionConfigSelectOption::new("claude-sonnet", "Claude Sonnet"),
+                        acp::SessionConfigSelectOption::new("claude-opus", "Claude Opus"),
+                    ],
+                )
+                .category(acp::SessionConfigOptionCategory::Model),
+            ]
+        };
+        let harness = SessionHarness::new(session_capabilities(), Vec::new(), Vec::new(), cx).await;
+        let client: Rc<dyn acp_thread::AgentConnection> = harness.client.clone();
+
+        // 1. Valid model + title override applies before returning thread.
+        harness
+            .new_responses
+            .try_send(Ok(acp::NewSessionResponse::new("sess-1")
+                .config_options(make_model_options("claude-sonnet"))))
+            .expect("queue new response");
+        harness
+            .config_responses
+            .try_send(Ok(acp::SetSessionConfigOptionResponse::new(
+                make_model_options("claude-opus"),
+            )))
+            .expect("queue config response");
+        let thread = bounded(
+            cx.update(|cx| {
+                client.clone().new_session_with_options(
+                    harness.project.clone(),
+                    PathList::new(&[session_path("a")]),
+                    Some("claude-opus".to_string()),
+                    Some("Custom v2 title".into()),
+                    cx,
+                )
+            }),
+            cx,
+        )
+        .await
+        .expect("valid model override");
+        let config_request = bounded(harness.config_requests.recv(), cx)
+            .await
+            .expect("config request");
+        assert_eq!(
+            config_request.value,
+            acp::SessionConfigOptionValue::id("claude-opus")
+        );
+        assert_eq!(
+            cx.update(|cx| thread.read(cx).title()),
+            Some("Custom v2 title".into())
+        );
+        let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
+        let current_options = cx.update(|cx| {
+            client
+                .session_config_options(&session_id, cx)
+                .expect("config options")
+                .config_options()
+        });
+        let current_model = current_options.iter().find_map(|option| {
+            if option.category != Some(acp::SessionConfigOptionCategory::Model) {
+                return None;
+            }
+            match &option.kind {
+                acp::SessionConfigKind::Select(select) => Some(select.current_value.0.as_ref()),
+                _ => None,
+            }
+        });
+        assert_eq!(current_model, Some("claude-opus"));
+        assert!(harness.closes.is_empty());
+
+        // 2. Invalid model override fails and closes the unused v2 session.
+        harness
+            .new_responses
+            .try_send(Ok(acp::NewSessionResponse::new("sess-2")
+                .config_options(make_model_options("claude-sonnet"))))
+            .expect("queue second new response");
+        let err = bounded(
+            cx.update(|cx| {
+                client.clone().new_session_with_options(
+                    harness.project.clone(),
+                    PathList::new(&[session_path("a")]),
+                    Some("nonexistent".to_string()),
+                    None,
+                    cx,
+                )
+            }),
+            cx,
+        )
+        .await
+        .expect_err("invalid model should fail");
+        assert!(err.to_string().contains("nonexistent"));
+        assert_eq!(
+            bounded(harness.closes.recv(), cx).await,
+            Ok(acp::SessionId::new("sess-2"))
+        );
     }
 }

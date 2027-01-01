@@ -1,10 +1,13 @@
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use acp_thread::{AgentConnection, LoadError};
-use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
+use agent_client_protocol::v2::schema as acp_v2;
+use agent_servers::{AcpConnection, AcpDebugMessage, AcpMcpServer, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
 use collections::HashMap;
+use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
@@ -88,6 +91,7 @@ pub struct AgentConnectionStore {
     project: Entity<Project>,
     entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
     owned_connections: Vec<Weak<dyn AgentConnection>>,
+    mcp_server: Option<AcpMcpServer>,
     shutdown: Option<watch::Sender<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -107,9 +111,15 @@ impl AgentConnectionStore {
             project,
             entries: HashMap::default(),
             owned_connections: Vec::new(),
+            mcp_server: None,
             shutdown: Some(shutdown),
             _subscriptions: vec![subscription, quit],
         }
+    }
+
+    pub fn with_mcp_server(mut self, server: AcpMcpServer) -> Self {
+        self.mcp_server = Some(server);
+        self
     }
 
     fn shutdown_connections(&mut self) {
@@ -337,11 +347,16 @@ impl AgentConnectionStore {
         let (loading_status_tx, loading_status_rx) = watch::channel::<Option<String>>(None);
 
         let agent_server_store = self.project.read(cx).agent_server_store().clone();
-        let delegate = AgentServerDelegate::new(
+        let mut delegate = AgentServerDelegate::new(
             agent_server_store,
             Some(new_version_tx),
             Some(loading_status_tx),
         );
+        if cx.has_flag::<CreateThreadToolFeatureFlag>()
+            && let Some(mcp_server) = self.mcp_server.clone()
+        {
+            delegate = delegate.with_mcp_server(mcp_server);
+        }
 
         let shutdown = self.shutdown.as_ref().map(watch::Sender::receiver);
         let connect_task =
@@ -380,6 +395,32 @@ impl AgentConnectionStore {
         });
         (new_version_rx, loading_status_rx, connect_task)
     }
+}
+
+pub(crate) async fn unauthenticated_auth_status(
+    connection: &Rc<dyn AgentConnection>,
+    cx: &mut gpui::AsyncApp,
+) -> Option<watch::Receiver<Option<acp_v2::AuthStatusResponse>>> {
+    use gpui::FutureExt as _;
+
+    let mut status = connection.auth_status()?;
+    // The query is shared by all views. A slow agent must not hold up session/new or list_models.
+    if status.borrow().is_none()
+        && !matches!(
+            status
+                .changed()
+                .with_timeout(Duration::from_millis(200), cx.background_executor())
+                .await,
+            Ok(Ok(()))
+        )
+    {
+        return None;
+    }
+    let is_unauthenticated = status
+        .borrow()
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.state == acp_v2::AuthState::Unauthenticated);
+    is_unauthenticated.then_some(status)
 }
 
 #[cfg(test)]

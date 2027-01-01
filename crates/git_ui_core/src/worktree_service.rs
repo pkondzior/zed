@@ -8,8 +8,8 @@ use askpass::AskPassDelegate;
 use collections::HashSet;
 use fs::Fs;
 use gpui::{
-    AsyncWindowContext, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
-    Task, TaskExt, WeakEntity,
+    AsyncApp, AsyncWindowContext, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    SharedString, Task, TaskExt, WeakEntity,
 };
 use project::Project;
 use project::git_store::Repository;
@@ -617,6 +617,25 @@ pub async fn await_and_rollback_on_failure(
                 rollback_failures.push(msg);
             }
         }
+
+        // `git::Repository::create_worktree` creates the per-worktree parent
+        // directory before running `git worktree add`; remove it if now empty.
+        if let Some(parent) = path.parent()
+            && let Err(parent_err) = fs
+                .remove_dir(
+                    parent,
+                    fs::RemoveOptions {
+                        recursive: false,
+                        ignore_if_not_exists: true,
+                    },
+                )
+                .await
+        {
+            log::debug!(
+                "left worktree parent directory {} in place after rollback: {parent_err}",
+                parent.display()
+            );
+        }
     }
     let mut error_message = format!("Failed to create worktree: {err}");
     if !rollback_failures.is_empty() {
@@ -851,6 +870,8 @@ fn create_worktree_workspace_inner(
         .into();
 
     workspace.set_active_worktree_creation(Some(display_name), false, cx);
+    let mut active_creation_guard =
+        ActiveWorktreeCreationGuard::new(workspace_handle.clone(), cx.to_async());
 
     cx.spawn_in(window, async move |_workspace_entity, mut cx| {
         let result = do_create_worktree(
@@ -868,6 +889,7 @@ fn create_worktree_workspace_inner(
             &mut cx,
         )
         .await;
+        active_creation_guard.disarm();
 
         if let Err(err) = &result {
             log::error!("Failed to create worktree: {err}");
@@ -895,6 +917,43 @@ fn create_worktree_workspace_inner(
 
         result
     })
+}
+
+struct ActiveWorktreeCreationGuard {
+    workspace: WeakEntity<Workspace>,
+    cx: Option<AsyncApp>,
+}
+
+impl ActiveWorktreeCreationGuard {
+    fn new(workspace: WeakEntity<Workspace>, cx: AsyncApp) -> Self {
+        Self {
+            workspace,
+            cx: Some(cx),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cx = None;
+    }
+}
+
+impl Drop for ActiveWorktreeCreationGuard {
+    fn drop(&mut self) {
+        let Some(cx) = self.cx.take() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        // Defer onto the foreground executor rather than updating synchronously in
+        // `Drop`, because a dropped task may be destroyed while `App` is already borrowed.
+        cx.spawn(async move |cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_active_worktree_creation(None, false, cx);
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 pub fn handle_switch_worktree(

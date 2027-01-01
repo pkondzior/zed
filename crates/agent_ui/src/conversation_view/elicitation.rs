@@ -407,6 +407,121 @@ impl ElicitationFormSubmission {
     }
 }
 
+pub(crate) fn validate_elicitation_form_json(
+    schema: &acp::ElicitationSchema,
+    v1_string_patterns: &BTreeMap<String, String>,
+    raw_content: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<IndexMap<String, acp::ElicitationContentValue>> {
+    if let Some(raw_content) = raw_content {
+        for key in raw_content.keys() {
+            anyhow::ensure!(
+                schema.properties.contains_key(key),
+                "Unknown elicitation field `{key}`."
+            );
+        }
+    }
+
+    let required = schema.required.as_deref().unwrap_or_default();
+    let mut content = IndexMap::new();
+
+    for (name, property) in &schema.properties {
+        let is_required = required.iter().any(|required| required == name);
+        let title = property_title(name, property);
+        let raw_value = raw_content
+            .and_then(|map| map.get(name))
+            .filter(|value| !value.is_null());
+
+        let Some(raw_value) = raw_value else {
+            if is_required {
+                anyhow::bail!("{title} is required.");
+            }
+            continue;
+        };
+
+        let pattern = v1_string_patterns.get(name).map(String::as_str);
+        let validated: acp::ElicitationContentValue = match property {
+            acp::ElicitationPropertySchema::String(string_schema) => {
+                let value = raw_value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("{title} must be a string."))?;
+                if value.is_empty() && is_required {
+                    anyhow::bail!("{title} is required.");
+                }
+                if !single_select_options(string_schema).is_empty() {
+                    validate_single_select_value(title.clone(), string_schema, value)
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                }
+                validate_string_value(title, string_schema, pattern, value)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                value.to_string().into()
+            }
+            acp::ElicitationPropertySchema::Number(number_schema) => {
+                let number = raw_value
+                    .as_f64()
+                    .ok_or_else(|| anyhow::anyhow!("{title} must be a number."))?;
+                let parsed = validate_number_value(title, number_schema, &number.to_string())
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                parsed.into()
+            }
+            acp::ElicitationPropertySchema::Integer(integer_schema) => {
+                let integer = raw_value
+                    .as_i64()
+                    .ok_or_else(|| anyhow::anyhow!("{title} must be an integer."))?;
+                let parsed = validate_integer_value(title, integer_schema, &integer.to_string())
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                parsed.into()
+            }
+            acp::ElicitationPropertySchema::Boolean(_) => {
+                let value = raw_value
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("{title} must be a boolean."))?;
+                value.into()
+            }
+            acp::ElicitationPropertySchema::Array(array_schema) => {
+                let items = raw_value
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("{title} must be an array of strings."))?;
+                let allowed = multi_select_options(array_schema);
+                let mut selected = Vec::with_capacity(items.len());
+                for item in items {
+                    let value = item
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("{title} entries must be strings."))?;
+                    if !allowed.iter().any(|option| option.value.as_str() == value) {
+                        anyhow::bail!("{title} contains invalid option `{value}`.");
+                    }
+                    if !selected.iter().any(|existing: &String| existing == value) {
+                        selected.push(value.to_string());
+                    }
+                }
+                if selected.is_empty() && is_required {
+                    anyhow::bail!("{title} is required.");
+                }
+                if array_schema
+                    .min_items
+                    .is_some_and(|min_items| selected.len() < min_items as usize)
+                {
+                    anyhow::bail!("{title} needs more selections.");
+                }
+                if array_schema
+                    .max_items
+                    .is_some_and(|max_items| selected.len() > max_items as usize)
+                {
+                    anyhow::bail!("{title} has too many selections.");
+                }
+                selected.into()
+            }
+            _ => {
+                anyhow::bail!("Unsupported elicitation property schema for `{name}`.");
+            }
+        };
+
+        content.insert(name.clone(), validated);
+    }
+
+    Ok(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

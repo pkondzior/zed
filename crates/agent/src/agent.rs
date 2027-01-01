@@ -3264,6 +3264,50 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
     }
 }
 
+fn resolve_authenticated_native_model(
+    model_id: &str,
+    cx: &mut App,
+) -> Result<language_model::LanguageModel> {
+    let available = available_native_agent(cx).models;
+    if let Some((provider, model)) = model_id.split_once('/')
+        && !provider.is_empty()
+        && !model.is_empty()
+        && available.iter().any(|candidate| candidate.id == model_id)
+    {
+        let selected = language_model::SelectedModel {
+            provider: language_model::LanguageModelProviderId::from(provider.to_string()),
+            model: language_model::LanguageModelId::from(model.to_string()),
+        };
+        if let Some(model) = LanguageModelRegistry::global(cx)
+            .update(cx, |registry, cx| registry.select_model(&selected, cx))
+        {
+            return Ok(model);
+        }
+    }
+    if available.is_empty() {
+        anyhow::bail!(
+            "No authenticated models are available for `{}`. Configure an LLM provider in Zed and retry.",
+            ZED_AGENT_ID.0
+        );
+    }
+    if available.len() <= 20 {
+        let valid_ids = available
+            .iter()
+            .map(|model| format!("`{}`", model.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "Unsupported or unauthenticated model `{model_id}` for `{}`. Available models: {valid_ids}.",
+            ZED_AGENT_ID.0
+        )
+    }
+    anyhow::bail!(
+        "Unsupported or unauthenticated model `{model_id}` for `{}`. List available models for `{}` to see valid IDs.",
+        ZED_AGENT_ID.0,
+        ZED_AGENT_ID.0
+    )
+}
+
 struct NativeSessionSubmissions {
     connection: NativeAgentConnection,
     session_id: acp_v2::SessionId,
@@ -3312,6 +3356,45 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         Task::ready(Ok(self
             .0
             .update(cx, |agent, cx| agent.new_session(project, cx))))
+    }
+
+    fn new_session_with_options(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        model: Option<String>,
+        title: Option<SharedString>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<acp_thread::AcpThread>>> {
+        if model.is_none() && title.is_none() {
+            return self.new_session(project, work_dirs, cx);
+        }
+        let model = match model.as_deref() {
+            Some(model_id) => match resolve_authenticated_native_model(model_id, cx) {
+                Ok(model) => Some(model),
+                Err(error) => return Task::ready(Err(error)),
+            },
+            None => None,
+        };
+        log::debug!("Creating new thread for project at: {work_dirs:?}");
+        let thread = self
+            .0
+            .update(cx, |agent, cx| agent.new_session(project, cx));
+        if let Some(model) = model {
+            let session_id = thread.read(cx).session_id().clone();
+            let Some(native_thread) = self.thread(&session_id, cx) else {
+                return Task::ready(Err(anyhow!("Native thread missing for session")));
+            };
+            native_thread.update(cx, |thread, cx| {
+                thread.set_model(model, cx);
+            });
+        }
+        if let Some(title) = title {
+            thread
+                .update(cx, |thread, cx| thread.set_title(title, cx))
+                .detach_and_log_err(cx);
+        }
+        Task::ready(Ok(thread))
     }
 
     fn supports_load_session(&self) -> bool {

@@ -36,6 +36,10 @@ impl ModelSelectorPopover {
         self.selector.read(cx).delegate.active_model()
     }
 
+    pub fn models<'a>(&self, cx: &'a App) -> Option<&'a acp_thread::AgentModelList> {
+        self.selector.read(cx).delegate.models()
+    }
+
     pub fn refresh_selected_model(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.selector.update(cx, |selector, cx| {
             selector.delegate.refresh_selected_model(window, cx);

@@ -278,6 +278,7 @@ impl AgentServer for CustomAgentServer {
                 store.clone(),
                 default_mode,
                 default_config_options,
+                delegate.mcp_server,
                 cx,
             )
             .await?;

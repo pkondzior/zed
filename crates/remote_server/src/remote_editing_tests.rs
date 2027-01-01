@@ -6481,6 +6481,7 @@ async fn test_remote_external_agent_receives_env_over_stdin(
         agent_server_store.downgrade(),
         None,
         HashMap::default(),
+        None,
         &mut cx.to_async(),
     )
     .await

@@ -5,14 +5,14 @@ use acp_thread::{
     PermissionPattern, PermissionRequest, PermissionRequestId, ProtocolErrorInfo, RetryStatus,
     SelectedPermissionOutcome, ThreadStatus, ToolCall, ToolCallContent, ToolCallStatus,
 };
-use acp_thread::{AgentConnection, Plan, PlanContent};
+use acp_thread::{AgentConnection, AgentModelList, Plan, PlanContent};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
 use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
-use agent_settings::{AgentProfileId, AgentSettings};
+use agent_settings::{AgentProfile, AgentProfileId, AgentSettings};
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
@@ -160,6 +160,122 @@ pub(crate) enum ThreadError {
         message: SharedString,
         acp_error_code: Option<SharedString>,
     },
+}
+
+impl ThreadError {
+    pub(crate) fn summary(&self) -> String {
+        match self {
+            Self::ZedPaymentRequired => "Zed payment required.".to_string(),
+            Self::DataRetentionConsentRequired => "Data retention consent required.".to_string(),
+            Self::Refusal => "Model refused the request.".to_string(),
+            Self::AuthenticationRequired(message) => message.to_string(),
+            Self::RateLimitExceeded { provider } => format!("Rate limit exceeded ({provider})."),
+            Self::ServerOverloaded { provider } => format!("Server overloaded ({provider})."),
+            Self::PromptTooLarge => "Prompt is too large for the model context window.".to_string(),
+            Self::NoCredentials { provider } => {
+                format!("No credentials configured for {provider}.")
+            }
+            Self::StreamError { provider } => format!("Stream error from {provider}."),
+            Self::AuthenticationFailed { provider } => {
+                format!("Authentication failed for {provider}.")
+            }
+            Self::PermissionDenied { provider, message } => match message {
+                Some(message) => format!("Permission denied ({provider}): {message}"),
+                None => format!("Permission denied ({provider})."),
+            },
+            Self::ProviderRejection { message } => message.to_string(),
+            Self::MaxOutputTokens => "Reached maximum output tokens.".to_string(),
+            Self::NoModelSelected => "No model selected.".to_string(),
+            Self::ApiError { provider } => format!("API error from {provider}."),
+            Self::Other { message, .. } => message.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PendingElicitationInfo {
+    pub elicitation_id: SharedString,
+    pub mode: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ThreadPlanEntryInfo {
+    pub content: String,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ThreadTokenUsageInfo {
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ThreadConfigOptionChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ThreadConfigOptionInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub kind: &'static str,
+    pub current_value: serde_json::Value,
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<ThreadConfigOptionChoice>>,
+}
+
+pub(crate) struct LiveThreadSnapshot {
+    pub state: &'static str,
+    pub model: Option<String>,
+    pub mode: Option<String>,
+    pub queued_messages: usize,
+    pub pending_permissions: usize,
+    pub error: Option<String>,
+    pub plan: Option<Vec<ThreadPlanEntryInfo>>,
+    pub token_usage: Option<ThreadTokenUsageInfo>,
+    pub elicitations: Vec<PendingElicitationInfo>,
+    pub options: Option<Vec<ThreadConfigOptionInfo>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ElicitationAnswerAction {
+    /// Accept the form elicitation with the values provided in `content`.
+    Accept,
+    /// Explicitly decline to answer the elicitation.
+    Decline,
+    /// Cancel/dismiss the elicitation.
+    Cancel,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ElicitationAnswerRequest {
+    /// Exact `elicitation_id` returned by `get_thread`.
+    pub elicitation_id: String,
+    /// Action to take: `accept`, `decline`, or `cancel`.
+    pub action: ElicitationAnswerAction,
+    /// Form field values matching the elicitation's JSON schema.
+    /// Required when `action` is `accept` for a form with required fields;
+    /// must be omitted for `decline` and `cancel`.
+    #[serde(default)]
+    pub content: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl From<anyhow::Error> for ThreadError {
@@ -317,6 +433,23 @@ impl Conversation {
         let session_id = thread_state.session_id().clone();
         for request in thread_state.pending_permission_requests() {
             self.add_permission_request(&session_id, &request.id);
+        }
+        for entry in thread_state.entries() {
+            if let acp_thread::AgentThreadEntry::Elicitation(elicitation_id) = entry
+                && thread_state
+                    .elicitation(elicitation_id)
+                    .is_some_and(|(_, elicitation)| {
+                        matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    })
+            {
+                let entries = self
+                    .elicitation_requests
+                    .entry(session_id.clone())
+                    .or_default();
+                if !entries.contains(elicitation_id) {
+                    entries.push(elicitation_id.clone());
+                }
+            }
         }
 
         let subscription = cx.subscribe(&thread, {
@@ -775,6 +908,440 @@ fn subagent_sessions_referenced_by_tool_calls(
     })
 }
 
+fn collect_live_thread_options(
+    connection: &dyn AgentConnection,
+    session_id: &acp_v2::SessionId,
+    session_config_options: Option<&dyn acp_thread::AgentSessionConfigOptions>,
+    root_view: &ThreadView,
+    current_model: Option<&str>,
+    cx: &App,
+) -> Vec<ThreadConfigOptionInfo> {
+    if let Some(config_options) = session_config_options {
+        let read_only = config_options.is_read_only();
+        return config_options
+            .config_options()
+            .into_iter()
+            .filter_map(|option| config_option_info_from_acp(option, read_only))
+            .collect();
+    }
+
+    if let Some(native_thread) = root_view.as_native_thread(cx) {
+        let thread = native_thread.read(cx);
+        let mut options = Vec::new();
+
+        let model_choices = root_view
+            .model_selector
+            .as_ref()
+            .and_then(|selector| selector.read(cx).models(cx))
+            .map(model_choices_from_list)
+            .filter(|choices| !choices.is_empty())
+            .unwrap_or_else(|| {
+                agent::available_native_agent(cx)
+                    .models
+                    .into_iter()
+                    .map(|model| ThreadConfigOptionChoice {
+                        value: model.id,
+                        name: model.name.to_string(),
+                        description: None,
+                        group: None,
+                    })
+                    .collect()
+            });
+        let active_model = current_model.map(ToOwned::to_owned).or_else(|| {
+            thread
+                .model()
+                .map(|model| format!("{}/{}", model.provider_id().0, model.id().0))
+        });
+        if let Some(current_value) = active_model
+            && !model_choices.is_empty()
+        {
+            options.push(ThreadConfigOptionInfo {
+                id: "model".to_string(),
+                name: "Model".to_string(),
+                description: None,
+                category: Some("model".to_string()),
+                kind: "select",
+                current_value: serde_json::Value::String(current_value),
+                read_only: false,
+                choices: Some(model_choices),
+            });
+        }
+
+        let profile_choices: Vec<_> = AgentProfile::available_profiles(cx)
+            .into_iter()
+            .map(|(id, name)| ThreadConfigOptionChoice {
+                value: id.0.to_string(),
+                name: name.to_string(),
+                description: None,
+                group: None,
+            })
+            .collect();
+        if !profile_choices.is_empty() {
+            options.push(ThreadConfigOptionInfo {
+                id: "mode".to_string(),
+                name: "Profile".to_string(),
+                description: None,
+                category: Some("mode".to_string()),
+                kind: "select",
+                current_value: serde_json::Value::String(thread.profile().0.to_string()),
+                read_only: false,
+                choices: Some(profile_choices),
+            });
+        }
+
+        if let Some(model) = thread.model() {
+            if model.supports_thinking() {
+                let effort_levels = model.supported_effort_levels();
+                let selected_effort = thread.thinking_effort().cloned();
+                let supports_disabling_thinking = model
+                    .supports_disabling_thinking_at_effort(selected_effort.as_deref())
+                    || effort_levels.iter().any(|level| {
+                        model.supports_disabling_thinking_at_effort(Some(level.value.as_ref()))
+                    });
+                if supports_disabling_thinking {
+                    options.push(ThreadConfigOptionInfo {
+                        id: "thinking".to_string(),
+                        name: "Thinking".to_string(),
+                        description: None,
+                        category: Some("thinking".to_string()),
+                        kind: "boolean",
+                        current_value: serde_json::Value::Bool(thread.thinking_enabled()),
+                        read_only: false,
+                        choices: None,
+                    });
+                }
+                if !effort_levels.is_empty() {
+                    let current_effort = selected_effort
+                        .or_else(|| {
+                            effort_levels
+                                .iter()
+                                .find(|level| level.is_default)
+                                .map(|level| level.value.to_string())
+                        })
+                        .or_else(|| effort_levels.first().map(|level| level.value.to_string()));
+                    if let Some(current_effort) = current_effort {
+                        options.push(ThreadConfigOptionInfo {
+                            id: "thought_level".to_string(),
+                            name: "Thinking Effort".to_string(),
+                            description: None,
+                            category: Some("thought_level".to_string()),
+                            kind: "select",
+                            current_value: serde_json::Value::String(current_effort),
+                            read_only: false,
+                            choices: Some(
+                                effort_levels
+                                    .into_iter()
+                                    .map(|level| ThreadConfigOptionChoice {
+                                        value: level.value.to_string(),
+                                        name: level.name.to_string(),
+                                        description: None,
+                                        group: None,
+                                    })
+                                    .collect(),
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if model.supports_ultrafast_mode {
+                let mut speed_choices = vec![ThreadConfigOptionChoice {
+                    value: "standard".to_string(),
+                    name: "Standard".to_string(),
+                    description: None,
+                    group: None,
+                }];
+                if model.supports_fast_mode() {
+                    speed_choices.push(ThreadConfigOptionChoice {
+                        value: "fast".to_string(),
+                        name: "Fast".to_string(),
+                        description: None,
+                        group: None,
+                    });
+                }
+                speed_choices.push(ThreadConfigOptionChoice {
+                    value: "ultrafast".to_string(),
+                    name: "Ultrafast".to_string(),
+                    description: None,
+                    group: None,
+                });
+                let current_speed = match thread
+                    .speed()
+                    .filter(|speed| model.supports_speed(*speed))
+                    .unwrap_or_default()
+                {
+                    language_model::Speed::Standard => "standard",
+                    language_model::Speed::Fast => "fast",
+                    language_model::Speed::Ultrafast => "ultrafast",
+                };
+                options.push(ThreadConfigOptionInfo {
+                    id: "speed".to_string(),
+                    name: "Speed".to_string(),
+                    description: None,
+                    category: Some("speed".to_string()),
+                    kind: "select",
+                    current_value: serde_json::Value::String(current_speed.to_string()),
+                    read_only: false,
+                    choices: Some(speed_choices),
+                });
+            } else if model.supports_fast_mode() {
+                options.push(ThreadConfigOptionInfo {
+                    id: "speed".to_string(),
+                    name: "Fast Mode".to_string(),
+                    description: None,
+                    category: Some("speed".to_string()),
+                    kind: "boolean",
+                    current_value: serde_json::Value::Bool(matches!(
+                        thread.speed(),
+                        Some(language_model::Speed::Fast)
+                    )),
+                    read_only: false,
+                    choices: None,
+                });
+            }
+        }
+
+        return options;
+    }
+
+    let mut options = Vec::new();
+    if let Some(current_value) = current_model
+        && let Some(choices) = root_view
+            .model_selector
+            .as_ref()
+            .and_then(|selector| selector.read(cx).models(cx))
+            .map(model_choices_from_list)
+        && !choices.is_empty()
+    {
+        options.push(ThreadConfigOptionInfo {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: None,
+            category: Some("model".to_string()),
+            kind: "select",
+            current_value: serde_json::Value::String(current_value.to_string()),
+            read_only: false,
+            choices: Some(choices),
+        });
+    }
+    if let Some(session_modes) = connection.session_modes(session_id, cx) {
+        let choices: Vec<_> = session_modes
+            .all_modes()
+            .into_iter()
+            .map(|mode| ThreadConfigOptionChoice {
+                value: mode.value.0.to_string(),
+                name: mode.name,
+                description: mode.description,
+                group: None,
+            })
+            .collect();
+        if !choices.is_empty() {
+            options.push(ThreadConfigOptionInfo {
+                id: "mode".to_string(),
+                name: "Mode".to_string(),
+                description: None,
+                category: Some("mode".to_string()),
+                kind: "select",
+                current_value: serde_json::Value::String(
+                    session_modes.current_mode().0.to_string(),
+                ),
+                read_only: false,
+                choices: Some(choices),
+            });
+        }
+    }
+    options
+}
+
+fn config_option_info_from_acp(
+    option: acp_v2::SessionConfigOption,
+    read_only: bool,
+) -> Option<ThreadConfigOptionInfo> {
+    let category = option.category.and_then(|category| match category {
+        acp_v2::SessionConfigOptionCategory::Mode => Some("mode".to_string()),
+        acp_v2::SessionConfigOptionCategory::Model => Some("model".to_string()),
+        acp_v2::SessionConfigOptionCategory::ModelConfig => Some("model_config".to_string()),
+        acp_v2::SessionConfigOptionCategory::ThoughtLevel => Some("thought_level".to_string()),
+        acp_v2::SessionConfigOptionCategory::Speed => Some("speed".to_string()),
+        acp_v2::SessionConfigOptionCategory::Other(other) => Some(other),
+        _ => None,
+    });
+    match option.kind {
+        acp_v2::SessionConfigKind::Select(select) => {
+            let choices = match select.options {
+                acp_v2::SessionConfigSelectOptions::Ungrouped(items) => items
+                    .into_iter()
+                    .map(|item| ThreadConfigOptionChoice {
+                        value: item.value.0.to_string(),
+                        name: item.name,
+                        description: item.description,
+                        group: None,
+                    })
+                    .collect::<Vec<_>>(),
+                acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups
+                    .into_iter()
+                    .flat_map(|group| {
+                        let group_name = group.name;
+                        group
+                            .options
+                            .into_iter()
+                            .map(move |item| ThreadConfigOptionChoice {
+                                value: item.value.0.to_string(),
+                                name: item.name,
+                                description: item.description,
+                                group: Some(group_name.clone()),
+                            })
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            if !read_only && choices.is_empty() {
+                return None;
+            }
+            Some(ThreadConfigOptionInfo {
+                id: option.config_id.0.to_string(),
+                name: option.name,
+                description: option.description,
+                category,
+                kind: "select",
+                current_value: serde_json::Value::String(select.current_value.0.to_string()),
+                read_only,
+                choices: Some(choices),
+            })
+        }
+        acp_v2::SessionConfigKind::Boolean(boolean) => Some(ThreadConfigOptionInfo {
+            id: option.config_id.0.to_string(),
+            name: option.name,
+            description: option.description,
+            category,
+            kind: "boolean",
+            current_value: serde_json::Value::Bool(boolean.current_value),
+            read_only,
+            choices: None,
+        }),
+        _ => None,
+    }
+}
+
+fn model_choices_from_list(models: &AgentModelList) -> Vec<ThreadConfigOptionChoice> {
+    match models {
+        AgentModelList::Flat(items) => items
+            .iter()
+            .filter(|model| model.disabled.is_none())
+            .map(|model| ThreadConfigOptionChoice {
+                value: model.id.to_string(),
+                name: model.name.to_string(),
+                description: model.description.as_ref().map(ToString::to_string),
+                group: None,
+            })
+            .collect(),
+        AgentModelList::Grouped(groups) => groups
+            .iter()
+            .flat_map(|(group_name, items)| {
+                items
+                    .iter()
+                    .filter(|model| model.disabled.is_none())
+                    .map(move |model| ThreadConfigOptionChoice {
+                        value: model.id.to_string(),
+                        name: model.name.to_string(),
+                        description: model.description.as_ref().map(ToString::to_string),
+                        group: Some(group_name.0.to_string()),
+                    })
+            })
+            .collect(),
+    }
+}
+
+fn is_safe_mutable_acp_category(category: Option<&acp_v2::SessionConfigOptionCategory>) -> bool {
+    matches!(
+        category,
+        Some(
+            acp_v2::SessionConfigOptionCategory::Model
+                | acp_v2::SessionConfigOptionCategory::ModelConfig
+                | acp_v2::SessionConfigOptionCategory::ThoughtLevel
+                | acp_v2::SessionConfigOptionCategory::Speed
+        )
+    )
+}
+
+fn parse_acp_config_update(
+    options: &[acp_v2::SessionConfigOption],
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(acp_v2::SessionConfigId, acp_v2::SessionConfigOptionValue)> {
+    let Some(option) = options
+        .iter()
+        .find(|option| option.config_id.0.as_ref() == key)
+    else {
+        anyhow::bail!(
+            "Unknown option `{key}` for this thread. Call `get_thread` with `include_options: true` to inspect available options."
+        );
+    };
+
+    if !is_safe_mutable_acp_category(option.category.as_ref()) {
+        anyhow::bail!("Option `{key}` cannot be modified via MCP for safety reasons.");
+    }
+
+    match &option.kind {
+        acp_v2::SessionConfigKind::Select(select) => {
+            let Some(requested) = value.as_str() else {
+                anyhow::bail!("Option `{key}` expects a string value.");
+            };
+            let is_valid = match &select.options {
+                acp_v2::SessionConfigSelectOptions::Ungrouped(items) => {
+                    items.iter().any(|item| item.value.0.as_ref() == requested)
+                }
+                acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups.iter().any(|group| {
+                    group
+                        .options
+                        .iter()
+                        .any(|item| item.value.0.as_ref() == requested)
+                }),
+                _ => false,
+            };
+            anyhow::ensure!(
+                is_valid,
+                "Invalid value `{requested}` for option `{key}`. Call `get_thread` with `include_options: true` to inspect allowed choices."
+            );
+            Ok((
+                option.config_id.clone(),
+                acp_v2::SessionConfigOptionValue::Id {
+                    value: acp_v2::SessionConfigValueId::new(requested.to_string()),
+                },
+            ))
+        }
+        acp_v2::SessionConfigKind::Boolean(_) => {
+            let Some(requested) = value.as_bool() else {
+                anyhow::bail!("Option `{key}` expects a boolean value.");
+            };
+            Ok((
+                option.config_id.clone(),
+                acp_v2::SessionConfigOptionValue::boolean(requested),
+            ))
+        }
+        _ => anyhow::bail!("Option `{key}` has an unsupported value kind."),
+    }
+}
+
+fn find_authenticated_native_model(
+    model_id: &str,
+    cx: &App,
+) -> Option<language_model::LanguageModel> {
+    let registry = language_model::LanguageModelRegistry::read_global(cx);
+    for provider in registry.visible_providers() {
+        if !provider.is_authenticated(cx) {
+            continue;
+        }
+        let provider_id = provider.id();
+        for model in provider.provided_models(cx) {
+            if format!("{}/{}", provider_id.0, model.id().0) == model_id {
+                return Some(model);
+            }
+        }
+    }
+    None
+}
+
 fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
     match event {
         AcpThreadEvent::NewEntry
@@ -824,6 +1391,7 @@ pub struct ConversationView {
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
+    initial_title_override: Option<SharedString>,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -859,6 +1427,10 @@ impl ConversationView {
         self.as_connected().is_some_and(|connected| {
             connected.auth_state.is_ok() && connected.connection.supports_logout()
         })
+    }
+
+    pub(crate) fn initial_title_override(&self) -> Option<&SharedString> {
+        self.initial_title_override.as_ref()
     }
 
     pub(crate) fn agent_auth_status(
@@ -917,6 +1489,755 @@ impl ConversationView {
     pub fn thread_view(&self, session_id: &acp_v2::SessionId) -> Option<Entity<ThreadView>> {
         let connected = self.as_connected()?;
         connected.threads.get(session_id).cloned()
+    }
+
+    pub(crate) fn agent_id(&self) -> project::AgentId {
+        self.agent.agent_id()
+    }
+
+    pub(crate) fn send_or_queue_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PromptDelivery> {
+        match &self.server_state {
+            ServerState::Loading { .. } => {
+                anyhow::bail!("Thread is still loading; try again once it finishes loading.")
+            }
+            ServerState::LoadError { error } => {
+                anyhow::bail!("Thread failed to load: {error}")
+            }
+            ServerState::Connected(connected) => {
+                if !connected.auth_state.is_ok() {
+                    anyhow::bail!("Agent requires authentication before messaging this thread.");
+                }
+                let thread_view = self
+                    .root_thread_view()
+                    .ok_or_else(|| anyhow!("Thread is not ready to accept messages."))?;
+                Ok(thread_view.update(cx, |thread_view, cx| {
+                    thread_view.send_or_queue_prompt(prompt, window, cx)
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn live_thread_snapshot(
+        &self,
+        include_options: bool,
+        cx: &App,
+    ) -> LiveThreadSnapshot {
+        match &self.server_state {
+            ServerState::Loading { .. } => LiveThreadSnapshot {
+                state: "loading",
+                model: None,
+                mode: None,
+                queued_messages: 0,
+                pending_permissions: 0,
+                error: None,
+                plan: None,
+                token_usage: None,
+                elicitations: Vec::new(),
+                options: None,
+            },
+            ServerState::LoadError { error } => LiveThreadSnapshot {
+                state: "load_error",
+                model: None,
+                mode: None,
+                queued_messages: 0,
+                pending_permissions: 0,
+                error: Some(error.to_string()),
+                plan: None,
+                token_usage: None,
+                elicitations: Vec::new(),
+                options: None,
+            },
+            ServerState::Connected(connected) => {
+                if !connected.auth_state.is_ok() {
+                    return LiveThreadSnapshot {
+                        state: "unauthenticated",
+                        model: None,
+                        mode: None,
+                        queued_messages: 0,
+                        pending_permissions: 0,
+                        error: Some("Agent requires authentication.".to_string()),
+                        plan: None,
+                        token_usage: None,
+                        elicitations: Vec::new(),
+                        options: None,
+                    };
+                }
+
+                let conversation = connected.conversation.read(cx);
+                let pending_permissions: usize = conversation
+                    .threads
+                    .values()
+                    .map(|thread| thread.read(cx).pending_permission_requests().count())
+                    .sum();
+
+                let mut elicitations = Vec::new();
+                for (session_id, ids) in &conversation.elicitation_requests {
+                    let Some(thread) = conversation.threads.get(session_id) else {
+                        continue;
+                    };
+                    let thread = thread.read(cx);
+                    for id in ids {
+                        let Some((_, elicitation)) = thread.elicitation(id) else {
+                            continue;
+                        };
+                        if !matches!(elicitation.status, ElicitationStatus::Pending { .. }) {
+                            continue;
+                        }
+                        let (mode, schema, url) = match &elicitation.request.mode {
+                            acp_v2::ElicitationMode::Form(form) => (
+                                "form",
+                                serde_json::to_value(&form.requested_schema).ok(),
+                                None,
+                            ),
+                            acp_v2::ElicitationMode::Url(url_mode) => {
+                                ("url", None, Some(url_mode.url.clone()))
+                            }
+                            _ => ("other", None, None),
+                        };
+                        elicitations.push(PendingElicitationInfo {
+                            elicitation_id: SharedString::from(elicitation.id.0.clone()),
+                            mode,
+                            message: elicitation.request.message.clone(),
+                            schema,
+                            url,
+                        });
+                    }
+                }
+
+                let Some(root_view) = self.root_thread_view() else {
+                    return LiveThreadSnapshot {
+                        state: "loading",
+                        model: None,
+                        mode: None,
+                        queued_messages: 0,
+                        pending_permissions,
+                        error: None,
+                        plan: None,
+                        token_usage: None,
+                        elicitations,
+                        options: None,
+                    };
+                };
+
+                let root_view = root_view.read(cx);
+                let root_thread = root_view.thread.read(cx);
+                let state = if !elicitations.is_empty() || pending_permissions > 0 {
+                    "waiting_for_input"
+                } else {
+                    match root_thread.status() {
+                        acp_thread::ThreadStatus::Generating => "generating",
+                        acp_thread::ThreadStatus::Idle => "idle",
+                        acp_thread::ThreadStatus::Unconfirmed => "unconfirmed",
+                    }
+                };
+                let session_config_options = connected
+                    .connection
+                    .session_config_options(root_thread.session_id(), cx);
+                let config_option_value = |category: acp_v2::SessionConfigOptionCategory| {
+                    session_config_options.as_ref().and_then(|config_options| {
+                        config_options
+                            .config_options()
+                            .into_iter()
+                            .find_map(|option| {
+                                if option.category != Some(category.clone()) {
+                                    return None;
+                                }
+                                match option.kind {
+                                    acp_v2::SessionConfigKind::Select(select) => {
+                                        Some(select.current_value.0.to_string())
+                                    }
+                                    _ => None,
+                                }
+                            })
+                    })
+                };
+                let model = config_option_value(acp_v2::SessionConfigOptionCategory::Model)
+                    .or_else(|| root_view.current_model_id(cx));
+                let mode = config_option_value(acp_v2::SessionConfigOptionCategory::Mode)
+                    .or_else(|| root_view.current_mode_id(cx).map(|mode| mode.to_string()));
+                let options = include_options.then(|| {
+                    collect_live_thread_options(
+                        connected.connection.as_ref(),
+                        root_thread.session_id(),
+                        session_config_options.as_deref(),
+                        root_view,
+                        model.as_deref(),
+                        cx,
+                    )
+                });
+                let queued_messages = root_view.message_queue.len();
+                let error = root_view.thread_error.as_ref().map(ThreadError::summary);
+                let plan = root_thread.plan().and_then(|plan| {
+                    let entries: Vec<_> = plan
+                        .entries()
+                        .iter()
+                        .map(|entry| ThreadPlanEntryInfo {
+                            content: entry.source.content.clone(),
+                            status: match entry.source.status {
+                                acp_v2::PlanEntryStatus::Pending => "pending",
+                                acp_v2::PlanEntryStatus::InProgress => "in_progress",
+                                acp_v2::PlanEntryStatus::Completed => "completed",
+                                _ => "other",
+                            },
+                        })
+                        .collect();
+                    (!entries.is_empty()).then_some(entries)
+                });
+                let token_usage = root_thread.token_usage().map(|usage| ThreadTokenUsageInfo {
+                    used_tokens: usage.used_tokens,
+                    max_tokens: usage.max_tokens,
+                });
+
+                LiveThreadSnapshot {
+                    state,
+                    model,
+                    mode,
+                    queued_messages,
+                    pending_permissions,
+                    error,
+                    plan,
+                    token_usage,
+                    elicitations,
+                    options,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_thread_settings(
+        &mut self,
+        title: Option<SharedString>,
+        options: serde_json::Map<String, serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if options.is_empty() {
+            if let Some(title) = title {
+                if let Some(root_view) = self.root_thread_view() {
+                    root_view.update(cx, |view, cx| view.rename(title, window, cx));
+                } else if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                    let thread_id = self.thread_id;
+                    store.update(cx, |store, cx| {
+                        store.set_title_override(thread_id, title, cx);
+                    });
+                }
+            }
+            return Task::ready(Ok(()));
+        }
+
+        let connected = match &self.server_state {
+            ServerState::Loading { .. } => {
+                return Task::ready(Err(anyhow!(
+                    "Thread is still loading; configuration options cannot be updated yet."
+                )));
+            }
+            ServerState::LoadError { error } => {
+                return Task::ready(Err(anyhow!("Thread failed to load: {error}")));
+            }
+            ServerState::Connected(connected) => {
+                if !connected.auth_state.is_ok() {
+                    return Task::ready(Err(anyhow!(
+                        "Agent requires authentication before updating thread options."
+                    )));
+                }
+                connected
+            }
+        };
+
+        let Some(root_view) = self.root_thread_view() else {
+            return Task::ready(Err(anyhow!(
+                "Thread is still loading; configuration options cannot be updated yet."
+            )));
+        };
+
+        let connection = connected.connection.clone();
+        let session_id = root_view.read(cx).thread.read(cx).session_id().clone();
+
+        if let Some(config_options) = connection.session_config_options(&session_id, cx) {
+            if config_options.is_read_only() {
+                return Task::ready(Err(anyhow!(
+                    "Session configuration for this thread is read-only."
+                )));
+            }
+
+            let initial_options = config_options.config_options();
+            let mut model_updates = Vec::new();
+            let mut other_updates = Vec::new();
+            for (key, value) in options {
+                let is_model = initial_options.iter().any(|option| {
+                    option.config_id.0.as_ref() == key
+                        && option.category == Some(acp_v2::SessionConfigOptionCategory::Model)
+                });
+                if is_model {
+                    model_updates.push((key, value));
+                } else {
+                    other_updates.push((key, value));
+                }
+            }
+
+            let mut validated_model_updates = Vec::with_capacity(model_updates.len());
+            for (key, value) in &model_updates {
+                match parse_acp_config_update(&initial_options, key, value) {
+                    Ok(parsed) => validated_model_updates.push(parsed),
+                    Err(error) => return Task::ready(Err(error)),
+                }
+            }
+
+            if validated_model_updates.is_empty() {
+                for (key, value) in &other_updates {
+                    if let Err(error) = parse_acp_config_update(&initial_options, key, value) {
+                        return Task::ready(Err(error));
+                    }
+                }
+            } else {
+                // Reject forbidden or malformed secondary options before changing the model.
+                for (key, value) in &other_updates {
+                    if let Some(existing) = initial_options
+                        .iter()
+                        .find(|option| option.config_id.0.as_ref() == key)
+                        && !is_safe_mutable_acp_category(existing.category.as_ref())
+                    {
+                        return Task::ready(Err(anyhow!(
+                            "Option `{key}` cannot be modified via MCP for safety reasons."
+                        )));
+                    }
+                    if !value.is_string() && !value.is_boolean() {
+                        return Task::ready(Err(anyhow!(
+                            "Option `{key}` expects a string or boolean value."
+                        )));
+                    }
+                }
+            }
+
+            return cx.spawn_in(window, async move |this, cx| {
+                let mut current_options = initial_options;
+                for (config_id, acp_value) in validated_model_updates {
+                    let task = cx.update(|_, cx| {
+                        config_options.set_config_option(config_id, acp_value, cx)
+                    })?;
+                    current_options = task.await?;
+                }
+                for (key, value) in other_updates {
+                    let (config_id, acp_value) =
+                        parse_acp_config_update(&current_options, &key, &value)?;
+                    let task = cx.update(|_, cx| {
+                        config_options.set_config_option(config_id, acp_value, cx)
+                    })?;
+                    current_options = task.await?;
+                }
+                if let Some(title) = title {
+                    this.update_in(cx, |this, window, cx| {
+                        if let Some(root_view) = this.root_thread_view() {
+                            root_view.update(cx, |view, cx| view.rename(title, window, cx));
+                        }
+                    })?;
+                }
+                Ok(())
+            });
+        }
+
+        if let Some(native_thread) = root_view.read(cx).as_native_thread(cx) {
+            for key in options.keys() {
+                if key == "mode" {
+                    return Task::ready(Err(anyhow!(
+                        "Option `mode` cannot be modified via MCP for safety reasons."
+                    )));
+                }
+                if !matches!(
+                    key.as_str(),
+                    "model" | "thinking" | "thought_level" | "speed"
+                ) {
+                    return Task::ready(Err(anyhow!(
+                        "Unknown option `{key}` for this thread. Call `get_thread` with `include_options: true` to inspect available options."
+                    )));
+                }
+            }
+
+            let requested_model = match options.get("model") {
+                Some(value) => {
+                    let Some(model_id) = value.as_str() else {
+                        return Task::ready(Err(anyhow!("Option `model` expects a string value.")));
+                    };
+                    let Some(model) = find_authenticated_native_model(model_id, cx) else {
+                        return Task::ready(Err(anyhow!(
+                            "Invalid value `{model_id}` for option `model`. Call `get_thread` with `include_options: true` to inspect allowed choices."
+                        )));
+                    };
+                    Some((model_id.to_string(), model))
+                }
+                None => None,
+            };
+
+            let target_model = requested_model
+                .as_ref()
+                .map(|(_, model)| model.clone())
+                .or_else(|| native_thread.read(cx).model().cloned());
+
+            let requested_effort = match options.get("thought_level") {
+                Some(value) => {
+                    let Some(effort) = value.as_str() else {
+                        return Task::ready(Err(anyhow!(
+                            "Option `thought_level` expects a string value."
+                        )));
+                    };
+                    let Some(model) = target_model.as_ref() else {
+                        return Task::ready(Err(anyhow!("No model is selected for this thread.")));
+                    };
+                    let effort_levels = model.supported_effort_levels();
+                    if !model.supports_thinking() || effort_levels.is_empty() {
+                        return Task::ready(Err(anyhow!(
+                            "Option `thought_level` is not supported by the selected model."
+                        )));
+                    }
+                    if !effort_levels
+                        .iter()
+                        .any(|level| level.value.as_ref() == effort)
+                    {
+                        return Task::ready(Err(anyhow!(
+                            "Invalid value `{effort}` for option `thought_level`. Call `get_thread` with `include_options: true` to inspect allowed choices."
+                        )));
+                    }
+                    Some(effort.to_string())
+                }
+                None => None,
+            };
+
+            let requested_thinking = match options.get("thinking") {
+                Some(value) => {
+                    let Some(enable) = value.as_bool() else {
+                        return Task::ready(Err(anyhow!(
+                            "Option `thinking` expects a boolean value."
+                        )));
+                    };
+                    let Some(model) = target_model.as_ref() else {
+                        return Task::ready(Err(anyhow!("No model is selected for this thread.")));
+                    };
+                    let effort_levels = model.supported_effort_levels();
+                    let effective_effort = requested_effort.clone().or_else(|| {
+                        if requested_model.is_none() {
+                            native_thread.read(cx).thinking_effort().cloned()
+                        } else {
+                            effort_levels
+                                .iter()
+                                .find(|level| level.is_default)
+                                .map(|level| level.value.to_string())
+                        }
+                    });
+                    let supports_disabling = model
+                        .supports_disabling_thinking_at_effort(effective_effort.as_deref())
+                        || effort_levels.iter().any(|level| {
+                            model.supports_disabling_thinking_at_effort(Some(level.value.as_ref()))
+                        });
+                    if !model.supports_thinking() || !supports_disabling {
+                        return Task::ready(Err(anyhow!(
+                            "Option `thinking` is not supported by the selected model."
+                        )));
+                    }
+                    if !enable
+                        && !model.supports_disabling_thinking_at_effort(effective_effort.as_deref())
+                    {
+                        return Task::ready(Err(anyhow!(
+                            "Thinking cannot be disabled at the selected effort level."
+                        )));
+                    }
+                    Some(enable)
+                }
+                None => None,
+            };
+
+            let requested_speed = match options.get("speed") {
+                Some(value) => {
+                    let Some(model) = target_model.as_ref() else {
+                        return Task::ready(Err(anyhow!("No model is selected for this thread.")));
+                    };
+                    if model.supports_ultrafast_mode {
+                        let Some(speed_str) = value.as_str() else {
+                            return Task::ready(Err(anyhow!(
+                                "Option `speed` expects a string value."
+                            )));
+                        };
+                        let speed = match speed_str {
+                            "standard" => language_model::Speed::Standard,
+                            "fast" if model.supports_fast_mode() => language_model::Speed::Fast,
+                            "ultrafast" => language_model::Speed::Ultrafast,
+                            _ => {
+                                return Task::ready(Err(anyhow!(
+                                    "Invalid value `{speed_str}` for option `speed`. Call `get_thread` with `include_options: true` to inspect allowed choices."
+                                )));
+                            }
+                        };
+                        Some(speed)
+                    } else if model.supports_fast_mode() {
+                        let Some(fast) = value.as_bool() else {
+                            return Task::ready(Err(anyhow!(
+                                "Option `speed` expects a boolean value."
+                            )));
+                        };
+                        Some(if fast {
+                            language_model::Speed::Fast
+                        } else {
+                            language_model::Speed::Standard
+                        })
+                    } else {
+                        return Task::ready(Err(anyhow!(
+                            "Option `speed` is not supported by the selected model."
+                        )));
+                    }
+                }
+                None => None,
+            };
+
+            let apply_native_overrides =
+                move |native_thread: &Entity<agent::Thread>, cx: &mut App| {
+                    native_thread.update(cx, |thread, cx| {
+                        // Mark thread-only so MCP updates do not overwrite the user's global defaults.
+                        thread.mark_thread_only(cx);
+                        if let Some(enable) = requested_thinking {
+                            thread.set_thinking_enabled(enable, cx);
+                        }
+                        if let Some(effort) = requested_effort.clone() {
+                            thread.set_thinking_effort(Some(effort), cx);
+                        }
+                        if let Some(speed) = requested_speed {
+                            thread.set_speed(Some(speed), cx);
+                        }
+                    });
+                };
+
+            if let Some((model_id, _)) = requested_model {
+                let Some(selector) = connection.model_selector(&session_id) else {
+                    return Task::ready(Err(anyhow!(
+                        "Model selection is not supported for this thread."
+                    )));
+                };
+                selector.mark_thread_only(cx);
+                let select_task =
+                    selector.select_model(acp_thread::AgentModelId::new(model_id), cx);
+                return cx.spawn_in(window, async move |this, cx| {
+                    select_task.await?;
+                    this.update_in(cx, |this, window, cx| {
+                        apply_native_overrides(&native_thread, cx);
+                        if let Some(root_view) = this.root_thread_view() {
+                            root_view.update(cx, |view, cx| {
+                                if let Some(model_selector) = view.model_selector.clone() {
+                                    model_selector.update(cx, |selector, cx| {
+                                        selector.refresh_selected_model(window, cx);
+                                    });
+                                }
+                                if let Some(title) = title {
+                                    view.rename(title, window, cx);
+                                }
+                            });
+                        }
+                    })?;
+                    Ok(())
+                });
+            }
+
+            apply_native_overrides(&native_thread, cx);
+            if let Some(title) = title {
+                root_view.update(cx, |view, cx| view.rename(title, window, cx));
+            }
+            return Task::ready(Ok(()));
+        }
+
+        for key in options.keys() {
+            if key == "mode" {
+                return Task::ready(Err(anyhow!(
+                    "Option `mode` cannot be modified via MCP for safety reasons."
+                )));
+            }
+            if key != "model" {
+                return Task::ready(Err(anyhow!(
+                    "Unknown option `{key}` for this thread. Call `get_thread` with `include_options: true` to inspect available options."
+                )));
+            }
+        }
+        let Some(model_id) = options.get("model").and_then(serde_json::Value::as_str) else {
+            return Task::ready(Err(anyhow!("Option `model` expects a string value.")));
+        };
+        let Some(selector) = connection.model_selector(&session_id) else {
+            return Task::ready(Err(anyhow!(
+                "Configuration options are not supported for this thread."
+            )));
+        };
+        let model_id = model_id.to_string();
+        let list_task = selector.list_models(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let models = list_task.await?;
+            let choices = model_choices_from_list(&models);
+            anyhow::ensure!(
+                choices.iter().any(|choice| choice.value == model_id),
+                "Invalid value `{model_id}` for option `model`. Call `get_thread` with `include_options: true` to inspect allowed choices."
+            );
+            let select_task = cx.update(|_, cx| {
+                selector.select_model(acp_thread::AgentModelId::new(model_id), cx)
+            })?;
+            select_task.await?;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(root_view) = this.root_thread_view() {
+                    root_view.update(cx, |view, cx| {
+                        if let Some(model_selector) = view.model_selector.clone() {
+                            model_selector.update(cx, |selector, cx| {
+                                selector.refresh_selected_model(window, cx);
+                            });
+                        }
+                        if let Some(title) = title {
+                            view.rename(title, window, cx);
+                        }
+                    });
+                }
+            })?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn answer_elicitations(
+        &mut self,
+        answers: Vec<ElicitationAnswerRequest>,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<SharedString>> {
+        anyhow::ensure!(!answers.is_empty(), "`answers` must not be empty.");
+
+        let conversation = match &self.server_state {
+            ServerState::Loading { .. } => {
+                anyhow::bail!("Thread is still loading; no elicitations are available yet.")
+            }
+            ServerState::LoadError { error } => {
+                anyhow::bail!("Thread failed to load: {error}")
+            }
+            ServerState::Connected(connected) => {
+                if !connected.auth_state.is_ok() {
+                    anyhow::bail!("Agent requires authentication before answering this thread.");
+                }
+                connected.conversation.clone()
+            }
+        };
+
+        let mut seen_ids = HashSet::default();
+        let mut validated = Vec::with_capacity(answers.len());
+
+        // Validate every answer before dispatching any response so a bad entry
+        // cannot partially resolve the thread's pending elicitations.
+        {
+            let conversation = conversation.read(cx);
+            for answer in answers {
+                anyhow::ensure!(
+                    !answer.elicitation_id.trim().is_empty(),
+                    "`elicitation_id` must not be empty."
+                );
+                anyhow::ensure!(
+                    seen_ids.insert(answer.elicitation_id.clone()),
+                    "Duplicate `elicitation_id` `{}` in `answers`.",
+                    answer.elicitation_id
+                );
+
+                let target_id = ElicitationEntryId(Arc::from(answer.elicitation_id.as_str()));
+                let found =
+                    conversation
+                        .elicitation_requests
+                        .iter()
+                        .find_map(|(session_id, ids)| {
+                            if !ids.contains(&target_id) {
+                                return None;
+                            }
+                            let thread = conversation.threads.get(session_id)?;
+                            let thread_state = thread.read(cx);
+                            let (_, elicitation) = thread_state.elicitation(&target_id)?;
+                            matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                                .then(|| (session_id.clone(), thread.clone()))
+                        });
+
+                let Some((session_id, thread)) = found else {
+                    anyhow::bail!(
+                        "No pending elicitation with id `{}`.",
+                        answer.elicitation_id
+                    );
+                };
+
+                let response = {
+                    let thread_state = thread.read(cx);
+                    let (_, elicitation) =
+                        thread_state.elicitation(&target_id).ok_or_else(|| {
+                            anyhow!(
+                                "No pending elicitation with id `{}`.",
+                                answer.elicitation_id
+                            )
+                        })?;
+                    match answer.action {
+                        ElicitationAnswerAction::Accept => match &elicitation.request.mode {
+                            acp_v2::ElicitationMode::Form(form) => {
+                                let content = elicitation::validate_elicitation_form_json(
+                                    &form.requested_schema,
+                                    &elicitation.v1_string_patterns,
+                                    answer.content.as_ref(),
+                                )?;
+                                acp_v2::CreateElicitationResponse::new(
+                                    acp_v2::ElicitationAction::Accept(
+                                        acp_v2::ElicitationAcceptAction::new()
+                                            .content(Some(content)),
+                                    ),
+                                )
+                            }
+                            acp_v2::ElicitationMode::Url(_) => {
+                                anyhow::bail!(
+                                    "URL elicitation `{}` requires user interaction in a browser and cannot be accepted via `answer_thread`; use `decline` or `cancel`.",
+                                    answer.elicitation_id
+                                );
+                            }
+                            _ => {
+                                anyhow::bail!(
+                                    "Unsupported elicitation mode for `{}`.",
+                                    answer.elicitation_id
+                                );
+                            }
+                        },
+                        ElicitationAnswerAction::Decline => {
+                            anyhow::ensure!(
+                                answer.content.is_none(),
+                                "`content` is only allowed when `action` is `accept` (for `{}`).",
+                                answer.elicitation_id
+                            );
+                            acp_v2::CreateElicitationResponse::new(
+                                acp_v2::ElicitationAction::Decline,
+                            )
+                        }
+                        ElicitationAnswerAction::Cancel => {
+                            anyhow::ensure!(
+                                answer.content.is_none(),
+                                "`content` is only allowed when `action` is `accept` (for `{}`).",
+                                answer.elicitation_id
+                            );
+                            acp_v2::CreateElicitationResponse::new(
+                                acp_v2::ElicitationAction::Cancel,
+                            )
+                        }
+                    }
+                };
+
+                validated.push((
+                    session_id,
+                    target_id,
+                    SharedString::from(answer.elicitation_id),
+                    response,
+                ));
+            }
+        }
+
+        let mut answered_ids = Vec::with_capacity(validated.len());
+        conversation.update(cx, |conversation, cx| {
+            for (session_id, target_id, display_id, response) in validated {
+                conversation.respond_to_elicitation(session_id, target_id, response, cx);
+                answered_ids.push(display_id);
+            }
+        });
+        cx.notify();
+        Ok(answered_ids)
     }
 
     pub fn as_connected(&self) -> Option<&ConnectedServerState> {
@@ -1093,6 +2414,7 @@ impl ConversationView {
         resume_session_id: Option<acp_v2::SessionId>,
         thread_id: Option<ThreadId>,
         work_dirs: Option<PathList>,
+        model: Option<String>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
         workspace: WeakEntity<Workspace>,
@@ -1147,6 +2469,8 @@ impl ConversationView {
 
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
 
+        let initial_title_override = resume_session_id.is_none().then(|| title.clone()).flatten();
+
         Self {
             agent: agent.clone(),
             connection_store: connection_store.clone(),
@@ -1157,12 +2481,14 @@ impl ConversationView {
             thread_store,
             thread_id,
             root_session_id: resume_session_id.clone(),
+            initial_title_override,
             server_state: Self::initial_state(
                 agent.clone(),
                 connection_store,
                 connection_key,
                 resume_session_id,
                 work_dirs,
+                model,
                 title,
                 project,
                 initial_content,
@@ -1319,6 +2645,7 @@ impl ConversationView {
             self.connection_key.clone(),
             resume_session_id,
             work_dirs,
+            None,
             title,
             self.project.clone(),
             None,
@@ -1346,6 +2673,7 @@ impl ConversationView {
         connection_key: Agent,
         resume_session_id: Option<acp_v2::SessionId>,
         work_dirs: Option<PathList>,
+        model: Option<String>,
         title: Option<SharedString>,
         project: Entity<Project>,
         initial_content: Option<AgentInitialContent>,
@@ -1474,9 +2802,13 @@ impl ConversationView {
                 .log_err()
             } else {
                 cx.update(|_, cx| {
-                    connection
-                        .clone()
-                        .new_session(project.clone(), session_work_dirs, cx)
+                    connection.clone().new_session_with_options(
+                        project.clone(),
+                        session_work_dirs,
+                        model,
+                        title,
+                        cx,
+                    )
                 })
                 .log_err()
             };
@@ -1611,11 +2943,6 @@ impl ConversationView {
         connection: &Rc<dyn AgentConnection>,
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<()> {
-        use gpui::FutureExt as _;
-
-        let Some(mut status) = connection.auth_status() else {
-            return Ok(());
-        };
         if !connection
             .auth_methods()
             .iter()
@@ -1623,25 +2950,11 @@ impl ConversationView {
         {
             return Ok(());
         }
-        // The query is shared by all views. A slow agent must not hold up session/new.
-        if status.borrow().is_none()
-            && !matches!(
-                status
-                    .changed()
-                    .with_timeout(Duration::from_millis(200), cx.background_executor())
-                    .await,
-                Ok(Ok(()))
-            )
-        {
+        let Some(mut status) =
+            crate::agent_connection_store::unauthenticated_auth_status(connection, cx).await
+        else {
             return Ok(());
-        }
-        if !status
-            .borrow()
-            .as_ref()
-            .is_some_and(|s| s.state == acp_v2::AuthState::Unauthenticated)
-        {
-            return Ok(());
-        }
+        };
 
         let (signed_in, wait) = futures::channel::oneshot::channel();
         cx.update(|window, cx| {
@@ -5738,6 +7051,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
+                    None,
                     view.workspace.clone(),
                     view.project.clone(),
                     view.thread_store.clone(),
@@ -8261,6 +9575,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
+                    None,
                     workspace.downgrade(),
                     project,
                     Some(thread_store),
@@ -8422,6 +9737,7 @@ pub(crate) mod tests {
                     connection_store,
                     Agent::Custom { id: "Test".into() },
                     Some(acp_v2::SessionId::new("restored-session")),
+                    None,
                     None,
                     None,
                     None,
@@ -8609,6 +9925,7 @@ pub(crate) mod tests {
                         Some(session_id),
                         Some(thread_id),
                         None,
+                        None,
                         Some("Old cached title".into()),
                         None,
                         workspace.downgrade(),
@@ -8696,6 +10013,7 @@ pub(crate) mod tests {
                     Some(acp_v2::SessionId::new("session-1")),
                     None,
                     Some(PathList::new(&[PathBuf::from("/project/subdir")])),
+                    None,
                     None,
                     None,
                     workspace.downgrade(),
@@ -9115,6 +10433,7 @@ pub(crate) mod tests {
                     connection_store,
                     Agent::Custom { id: "Flaky".into() },
                     Some(resume_session_id.clone()),
+                    None,
                     None,
                     None,
                     None,
@@ -9844,6 +11163,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
+                    None,
                     workspace.downgrade(),
                     project.clone(),
                     Some(thread_store),
@@ -9942,6 +11262,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
+                    None,
                     workspace.downgrade(),
                     project.clone(),
                     Some(thread_store),
@@ -10017,6 +11338,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
+                    None,
                     workspace.downgrade(),
                     project.clone(),
                     Some(thread_store),
@@ -10079,6 +11401,7 @@ pub(crate) mod tests {
                     Rc::new(StubAgentServer::default_response()),
                     connection_store,
                     Agent::Custom { id: "Test".into() },
+                    None,
                     None,
                     None,
                     None,
@@ -10204,6 +11527,7 @@ pub(crate) mod tests {
                     )),
                     connection_store,
                     Agent::Custom { id: "Test".into() },
+                    None,
                     None,
                     None,
                     None,
@@ -10933,6 +12257,7 @@ pub(crate) mod tests {
                     Rc::new(agent),
                     connection_store.clone(),
                     agent_key.clone(),
+                    None,
                     None,
                     None,
                     None,
@@ -12039,6 +13364,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
+                    None,
                     workspace.downgrade(),
                     project.clone(),
                     Some(thread_store.clone()),
@@ -12209,6 +13535,7 @@ pub(crate) mod tests {
                     Rc::new(StubAgentServer::new(connection.as_ref().clone())),
                     connection_store,
                     Agent::Custom { id: "Test".into() },
+                    None,
                     None,
                     None,
                     None,
@@ -21444,6 +22771,7 @@ pub(crate) mod tests {
                     Rc::new(StubAgentServer::default_response()),
                     connection_store,
                     Agent::Custom { id: "Test".into() },
+                    None,
                     None,
                     None,
                     None,

@@ -12,9 +12,10 @@ use http_client::read_no_proxy_from_env;
 use project::{AgentId, Project, agent_server_store::AgentServerStore};
 
 use acp_thread::AgentConnection;
+use agent_client_protocol::mcp_server::{McpOutcome, McpRequest};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
-use gpui::{App, AppContext, Entity, Task};
+use gpui::{App, AppContext, AsyncApp, Entity, SharedString, Task};
 use settings::{AgentConfigOptionValue, SettingsStore};
 use std::{any::Any, rc::Rc, sync::Arc};
 
@@ -28,10 +29,26 @@ pub use acp::{
     GEMINI_TERMINAL_AUTH_METHOD_ID, v2_terminal_client_builder,
 };
 
+pub type AcpMcpHandler = Rc<
+    dyn Fn(
+        McpRequest,
+        Option<acp_v2::SessionId>,
+        &mut AsyncApp,
+    ) -> Task<Result<McpOutcome, agent_client_protocol::Error>>,
+>;
+
+#[derive(Clone)]
+pub struct AcpMcpServer {
+    pub name: SharedString,
+    pub server_id: SharedString,
+    pub handler: AcpMcpHandler,
+}
+
 pub struct AgentServerDelegate {
     store: Entity<AgentServerStore>,
     new_version_available: Option<watch::Sender<Option<String>>>,
     loading_status: Option<watch::Sender<Option<String>>>,
+    mcp_server: Option<AcpMcpServer>,
 }
 
 impl AgentServerDelegate {
@@ -44,7 +61,17 @@ impl AgentServerDelegate {
             store,
             new_version_available: new_version_tx,
             loading_status: loading_status_tx,
+            mcp_server: None,
         }
+    }
+
+    pub fn with_mcp_server(mut self, server: AcpMcpServer) -> Self {
+        self.mcp_server = Some(server);
+        self
+    }
+
+    pub fn mcp_server(&self) -> Option<AcpMcpServer> {
+        self.mcp_server.clone()
     }
 }
 

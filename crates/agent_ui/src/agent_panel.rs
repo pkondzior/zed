@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     fmt,
     path::PathBuf,
     rc::Rc,
@@ -56,9 +55,7 @@ use crate::{
     OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
     ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
     ToggleOptionsMenu,
-    conversation_view::{
-        AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
-    },
+    conversation_view::{AcpThreadViewEvent, ThreadView, reset_fast_mode_warnings},
     ui::{AgentNotification, AgentNotificationEvent, EndTrialUpsell},
 };
 use agent_settings::AgentSettings;
@@ -1051,8 +1048,8 @@ pub struct CreateThreadOptions {
     pub initial_content: Option<AgentInitialContent>,
     /// Agent to use. Defaults to the panel's selected agent.
     pub agent: Option<Agent>,
-    /// Model override, as `provider/model-id`. Only applied when the thread
-    /// uses the native Zed agent.
+    /// Model override (`provider/model-id` for Zed Agent, or an agent-specific
+    /// model ID for external ACP agents).
     pub model: Option<String>,
     /// Working directories to attach to the new thread (e.g., the path of a
     /// freshly-created sibling worktree). When `None`, the thread inherits
@@ -1571,7 +1568,7 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -1613,7 +1610,10 @@ impl AgentPanel {
             })
         });
 
-        let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let mcp_server =
+            crate::mcp_service::zed_mcp_server(cx.weak_entity(), window.window_handle());
+        let connection_store =
+            cx.new(|cx| AgentConnectionStore::new(project.clone(), cx).with_mcp_server(mcp_server));
         let _project_subscription =
             cx.subscribe(&project, |this, _project, event, cx| match event {
                 project::Event::WorktreeAdded(_)
@@ -1745,6 +1745,19 @@ impl AgentPanel {
         &self.connection_store
     }
 
+    pub(crate) fn project(&self) -> &Entity<Project> {
+        &self.project
+    }
+
+    pub(crate) fn fs(&self) -> &Arc<dyn Fs> {
+        &self.fs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selected_agent_for_tests(&mut self, agent: Agent) {
+        self.selected_agent = agent;
+    }
+
     pub fn fork_thread_by_id(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         let store = ThreadMetadataStore::global(cx);
         let Some(source) = store.read(cx).entry(thread_id).cloned() else {
@@ -1818,15 +1831,12 @@ impl AgentPanel {
         }
     }
 
-    /// Connects to the agent if needed and forks the session without opening it.
-    pub fn fork_thread(
+    pub(crate) fn resolve_session_fork(
         &mut self,
         agent_id: AgentId,
         session_id: acp_v2::SessionId,
-        work_dirs: PathList,
-        title: SharedString,
         cx: &mut Context<Self>,
-    ) -> Task<Result<acp_v2::SessionId>> {
+    ) -> Task<Result<Rc<dyn acp_thread::AgentSessionFork>>> {
         let agent = Agent::from(agent_id);
         let agent_label = agent.label();
         let server = agent.server(self.fs.clone(), self.thread_store.clone());
@@ -1836,14 +1846,28 @@ impl AgentPanel {
         let connect_task = connection_entry.read(cx).wait_for_connection();
         cx.spawn(async move |_this, cx| {
             let connected = connect_task.await?;
-            let fork_task = cx.update(|cx| {
+            cx.update(|cx| {
                 connected
                     .connection
                     .fork(&session_id, cx)
-                    .map(|fork| fork.run(work_dirs, title, cx))
                     .ok_or_else(|| anyhow!("Forking threads is not supported by {agent_label}"))
-            })?;
-            fork_task.await
+            })
+        })
+    }
+
+    /// Connects to the agent if needed and forks the session without opening it.
+    pub fn fork_thread(
+        &mut self,
+        agent_id: AgentId,
+        session_id: acp_v2::SessionId,
+        work_dirs: PathList,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        let fork_handle = self.resolve_session_fork(agent_id, session_id, cx);
+        cx.spawn(async move |_this, cx| {
+            let fork = fork_handle.await?;
+            cx.update(|cx| fork.run(work_dirs, title, cx)).await
         })
     }
 
@@ -3501,6 +3525,37 @@ impl AgentPanel {
         thread_id
     }
 
+    pub(crate) fn schedule_resumed_thread(
+        &mut self,
+        agent: Agent,
+        thread_id: ThreadId,
+        work_dirs: Option<PathList>,
+        title: Option<SharedString>,
+        initial_content: Option<AgentInitialContent>,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved_selected_agent =
+            (agent != self.selected_agent).then(|| self.selected_agent.clone());
+        let thread = self.create_agent_thread_with_server(
+            agent,
+            None,
+            Some(thread_id),
+            work_dirs,
+            title,
+            initial_content,
+            None,
+            source,
+            window,
+            cx,
+        );
+        if let Some(original) = saved_selected_agent {
+            self.set_selected_agent_and_persist(original, cx);
+        }
+        self.insert_retained_thread(thread_id, thread.conversation_view, cx);
+    }
+
     pub fn active_thread_id(&self, cx: &App) -> Option<ThreadId> {
         match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
@@ -4513,7 +4568,11 @@ impl AgentPanel {
             .iter()
             .filter(|(_id, view)| {
                 let view = view.read(cx);
-                if view.has_pending_selections() || view.has_saved_input() {
+                // Keep views that still hold in-memory work not backed by a loaded
+                // session (pending selections, recovery input, or an active startup).
+                // Other views without a `root_thread_view` (e.g. `LoadError`) can be
+                // evicted freely.
+                if view.has_pending_selections() || view.has_saved_input() || view.is_loading() {
                     return false;
                 }
                 let Some(thread_view) = view.root_thread_view() else {
@@ -4898,6 +4957,7 @@ impl AgentPanel {
                 resume_session_id,
                 Some(thread_id),
                 work_dirs,
+                model_override,
                 title,
                 initial_content,
                 workspace.clone(),
@@ -4931,27 +4991,6 @@ impl AgentPanel {
         // Try installing the host eagerly as well, in case the connection is
         // already established by the time the observe fires.
         self.ensure_sibling_host_installed(&conversation_view, window, cx);
-
-        if let Some(model) = model_override {
-            // The native thread is constructed asynchronously after the
-            // connection establishes. Wait for the first `RootThreadUpdated`
-            // event that yields a native thread, then apply the override once.
-            let applied = Cell::new(false);
-            cx.subscribe(
-                &conversation_view,
-                move |_this, view, _event: &RootThreadUpdated, cx| {
-                    if applied.get() {
-                        return;
-                    }
-                    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
-                        return;
-                    };
-                    apply_native_model_override(&native_thread, &model, cx);
-                    applied.set(true);
-                },
-            )
-            .detach();
-        }
 
         AgentThread { conversation_view }
     }
@@ -5001,42 +5040,65 @@ impl AgentPanel {
     }
 }
 
-/// Apply a `provider/model-id` model override to a freshly-created native thread.
-/// Best-effort: logs an error and leaves the default model in place if the
-/// string can't be parsed or the model isn't registered.
-pub(crate) fn apply_native_model_override(
-    thread: &Entity<agent::Thread>,
-    model_id: &str,
-    cx: &mut App,
-) {
-    let Some(selected) = parse_provider_slash_model(model_id) else {
-        log::warn!(
-            "create_thread: could not parse model override {model_id:?}; expected `provider/model-id`"
-        );
-        return;
-    };
-    let model = LanguageModelRegistry::global(cx)
-        .update(cx, |registry, cx| registry.select_model(&selected, cx));
-    let Some(model) = model else {
-        log::warn!(
-            "create_thread: no model registered for {model_id:?}; using thread's default model"
-        );
-        return;
-    };
-    thread.update(cx, |thread, cx| {
-        thread.set_model(model, cx);
-    });
-}
-
-fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedModel> {
-    let (provider, model) = input.split_once('/')?;
-    if provider.is_empty() || model.is_empty() {
-        return None;
+pub(crate) async fn prepare_sibling_destination(
+    panel: &WeakEntity<AgentPanel>,
+    window: gpui::AnyWindowHandle,
+    use_new_worktree: bool,
+    worktree_name: Option<String>,
+    base_ref: Option<String>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(WeakEntity<AgentPanel>, Option<String>)> {
+    if !use_new_worktree {
+        return Ok((panel.clone(), None));
     }
-    Some(language_model::SelectedModel {
-        provider: language_model::LanguageModelProviderId::from(provider.to_string()),
-        model: language_model::LanguageModelId::from(model.to_string()),
-    })
+    let workspace = panel.read_with(cx, |panel, _cx| panel.workspace.clone())?;
+    let workspace = workspace
+        .upgrade()
+        .ok_or_else(|| anyhow!("Source workspace is no longer available"))?;
+    // The branch target follows the existing UI semantics: when `base_ref` is
+    // set, treat it as the ref to base off of (resolved like
+    // `git switch --detach <ref>`); otherwise base off the current HEAD.
+    // Either way the new worktrees are in detached HEAD state — the agent can
+    // attach to a branch via git afterwards.
+    let branch_target = match base_ref {
+        Some(ref_name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch { name: ref_name },
+        None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
+    };
+    let action = zed_actions::CreateWorktree {
+        worktree_name,
+        branch_target,
+    };
+    let creation = window.update(cx, |_root, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            git_ui_core::worktree_service::create_worktree_workspace(
+                workspace, &action, window, None, cx,
+            )
+        })
+    })?;
+    let created = creation
+        .await
+        .context("failed to create worktree workspace")?;
+    // The creation flow tells us when the project had multiple worktrees of
+    // the same underlying repo, which it consolidates into one new worktree —
+    // flag it so the calling agent knows the result may not reflect every
+    // source worktree's state.
+    let worktree_warning = created.consolidated_worktrees.then(|| {
+        "The project contained multiple worktrees backed by the same git \
+         repository, so they were consolidated into a single new worktree. \
+         The new thread's worktree is based on one of them and may not \
+         reflect the exact state of the others."
+            .to_string()
+    });
+    // Locate the agent panel on the new workspace. We rely on the panel having
+    // registered by the time `create_worktree_workspace` returns —
+    // `open_worktree_workspace` explicitly awaits `take_panels_task` and the
+    // initial scan.
+    let target_panel = created
+        .workspace
+        .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
+        .ok_or_else(|| anyhow!("new workspace did not register an agent panel"))?
+        .downgrade();
+    Ok((target_panel, worktree_warning))
 }
 
 /// Bridges agent-side `SiblingThreadHost` calls to `AgentPanel`. Constructed
@@ -5113,63 +5175,15 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             // worktree" from the worktree picker. The sibling thread is then
             // created inside the new workspace's agent panel, so it lives
             // alongside any threads the user would create there manually.
-            let mut worktree_warning: Option<String> = None;
-            let target_panel = if request.use_new_worktree {
-                let workspace = panel.read_with(cx, |panel, _cx| panel.workspace.clone())?;
-                let workspace = workspace
-                    .upgrade()
-                    .ok_or_else(|| anyhow!("Source workspace is no longer available"))?;
-                // The branch target follows the existing UI semantics: when
-                // `base_ref` is set, treat it as the ref to base off of
-                // (resolved like `git switch --detach <ref>`); otherwise base
-                // off the current HEAD. Either way the new worktrees are in
-                // detached HEAD state — the agent can attach to a branch via
-                // git afterwards.
-                let branch_target = match request.base_ref.as_ref() {
-                    Some(ref_name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
-                        name: ref_name.clone(),
-                    },
-                    None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-                };
-                let action = zed_actions::CreateWorktree {
-                    worktree_name: request.worktree_name.clone(),
-                    branch_target,
-                };
-                let creation = window.update(cx, |_root, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        git_ui_core::worktree_service::create_worktree_workspace(
-                            workspace, &action, window, None, cx,
-                        )
-                    })
-                })?;
-                let created = creation
-                    .await
-                    .context("failed to create worktree workspace")?;
-                // The creation flow tells us when the project had multiple
-                // worktrees of the same underlying repo, which it consolidates
-                // into one new worktree — flag it so the calling agent knows
-                // the result may not reflect every source worktree's state.
-                if created.consolidated_worktrees {
-                    worktree_warning = Some(
-                        "The project contained multiple worktrees backed by the same git \
-                         repository, so they were consolidated into a single new worktree. \
-                         The new thread's worktree is based on one of them and may not \
-                         reflect the exact state of the others."
-                            .to_string(),
-                    );
-                }
-                // Locate the agent panel on the new workspace. We rely on
-                // the panel having registered by the time
-                // `create_worktree_workspace` returns — `open_worktree_workspace`
-                // explicitly awaits `take_panels_task` and the initial scan.
-                created
-                    .workspace
-                    .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
-                    .ok_or_else(|| anyhow!("new workspace did not register an agent panel"))?
-                    .downgrade()
-            } else {
-                panel.clone()
-            };
+            let (target_panel, worktree_warning) = prepare_sibling_destination(
+                &panel,
+                window,
+                request.use_new_worktree,
+                request.worktree_name.clone(),
+                request.base_ref.clone(),
+                cx,
+            )
+            .await?;
             // Both the source panel and any newly-opened worktree workspace
             // live in the same OS window (the new workspace is a tab on the
             // existing MultiWorkspace), so the original window handle is
@@ -14066,6 +14080,10 @@ mod tests {
         assert!(
             !fs.is_dir(&orphan_path).await,
             "orphan worktree directory should be removed by filesystem cleanup"
+        );
+        assert!(
+            !fs.is_dir(Path::new("/worktrees/branch")).await,
+            "empty worktree parent directory should also be removed after rollback"
         );
     }
 

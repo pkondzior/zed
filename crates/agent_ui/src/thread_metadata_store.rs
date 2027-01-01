@@ -38,6 +38,12 @@ impl ThreadId {
         Self(uuid::Uuid::new_v4())
     }
 
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        let uuid = uuid::Uuid::parse_str(value.trim())
+            .with_context(|| format!("Invalid thread ID `{value}`"))?;
+        Ok(Self(uuid))
+    }
+
     /// Stable, hyphenated string form suitable for use as a key.
     pub fn to_key_string(&self) -> String {
         self.0.hyphenated().to_string()
@@ -1378,7 +1384,10 @@ impl ThreadMetadataStore {
             Some(thread_ref.session_id().clone())
         };
         let title = thread_ref.title();
-        let title_override = existing_thread.and_then(|t| t.title_override.clone());
+        let title_override = match existing_thread {
+            Some(existing) => existing.title_override.clone(),
+            None => view.initial_title_override().cloned(),
+        };
 
         let updated_at = Utc::now();
 

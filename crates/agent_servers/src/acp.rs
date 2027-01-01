@@ -23,6 +23,7 @@ use action_log::ActionLog;
 use agent_client_protocol::{
     Agent, Client, ErrorCode as RpcErrorCode, HandleDispatchFrom, Handled, JsonRpcMessage,
     JsonRpcResponse, Protocol, Responder, UntypedMessage,
+    mcp_server::{MCP_SERVER_UNAVAILABLE, McpOutcome, McpRequest},
     v2::{
         Builder as V2Builder, ConnectionTo as V2ConnectionTo, InitializeOutcome,
         Responder as V2Responder,
@@ -189,6 +190,7 @@ pub async fn connect(
     agent_server_store: WeakEntity<AgentServerStore>,
     default_mode: Option<acp_v2::SessionConfigValueId>,
     default_config_options: HashMap<String, settings::AgentConfigOptionValue>,
+    mcp_server: Option<crate::AcpMcpServer>,
     cx: &mut AsyncApp,
 ) -> Result<Rc<dyn acp_thread::AgentConnection>> {
     let negotiation_error = if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
@@ -197,6 +199,7 @@ pub async fn connect(
             project.clone(),
             command.clone(),
             agent_server_store.clone(),
+            mcp_server.clone(),
             cx,
         )
         .await
@@ -219,6 +222,7 @@ pub async fn connect(
         agent_server_store,
         default_mode,
         default_config_options,
+        mcp_server,
         cx,
     )
     .await
@@ -311,6 +315,157 @@ where
     }
 }
 
+#[derive(Default)]
+struct ActiveMcpRequestsState {
+    next_id: u64,
+    tasks: HashMap<u64, Task<()>>,
+}
+
+#[derive(Default)]
+struct ActiveMcpRequests(Rc<RefCell<ActiveMcpRequestsState>>);
+
+impl ActiveMcpRequests {
+    fn spawn(&self, cx: &AsyncApp, run: impl AsyncFnOnce(&mut AsyncApp) + 'static) {
+        let active_requests = Rc::downgrade(&self.0);
+        let token = {
+            let mut state = self.0.borrow_mut();
+            let token = state.next_id;
+            state.next_id = token.wrapping_add(1);
+            token
+        };
+        let task = cx.spawn(async move |cx| {
+            run(cx).await;
+            if let Some(active_requests) = active_requests.upgrade() {
+                let _task = active_requests.borrow_mut().tasks.remove(&token);
+            }
+        });
+        self.0.borrow_mut().tasks.insert(token, task);
+    }
+
+    fn cancel_all(&self) {
+        let tasks = std::mem::take(&mut self.0.borrow_mut().tasks);
+        drop(tasks);
+    }
+}
+
+#[derive(Default)]
+struct McpSessionRoutesState {
+    next_id: u64,
+    by_server_id: HashMap<Arc<str>, Option<acp_v2::SessionId>>,
+    by_session_id: HashMap<acp_v2::SessionId, Arc<str>>,
+}
+
+#[derive(Clone, Default)]
+struct McpSessionRoutes(Rc<RefCell<McpSessionRoutesState>>);
+
+struct McpRouteLease {
+    routes: McpSessionRoutes,
+    server_id: Option<Arc<str>>,
+    owns_entry: bool,
+}
+
+impl McpRouteLease {
+    fn server_id(&self) -> &str {
+        self.server_id.as_deref().unwrap_or_default()
+    }
+
+    fn bind_new_session(mut self, session_id: acp_v2::SessionId) {
+        if let Some(server_id) = self.server_id.take() {
+            self.routes.bind_session(server_id, session_id);
+        }
+    }
+
+    fn commit(mut self) {
+        self.server_id.take();
+    }
+}
+
+impl Drop for McpRouteLease {
+    fn drop(&mut self) {
+        if self.owns_entry
+            && let Some(server_id) = self.server_id.take()
+        {
+            self.routes.remove_server_id(&server_id);
+        }
+    }
+}
+
+impl McpSessionRoutes {
+    fn mint_server_id(state: &mut McpSessionRoutesState, prefix: &str) -> Arc<str> {
+        state.next_id = state.next_id.wrapping_add(1);
+        Arc::from(format!("{prefix}-{}", state.next_id))
+    }
+
+    fn reserve_pending(&self, prefix: &str) -> McpRouteLease {
+        let mut state = self.0.borrow_mut();
+        let server_id = Self::mint_server_id(&mut state, prefix);
+        state.by_server_id.insert(server_id.clone(), None);
+        McpRouteLease {
+            routes: self.clone(),
+            server_id: Some(server_id),
+            owns_entry: true,
+        }
+    }
+
+    fn register_for_session(&self, prefix: &str, session_id: &acp_v2::SessionId) -> McpRouteLease {
+        let mut state = self.0.borrow_mut();
+        if let Some(existing) = state.by_session_id.get(session_id).cloned() {
+            return McpRouteLease {
+                routes: self.clone(),
+                server_id: Some(existing),
+                owns_entry: false,
+            };
+        }
+        let server_id = Self::mint_server_id(&mut state, prefix);
+        state
+            .by_server_id
+            .insert(server_id.clone(), Some(session_id.clone()));
+        state
+            .by_session_id
+            .insert(session_id.clone(), server_id.clone());
+        McpRouteLease {
+            routes: self.clone(),
+            server_id: Some(server_id),
+            owns_entry: true,
+        }
+    }
+
+    fn bind_session(&self, server_id: Arc<str>, session_id: acp_v2::SessionId) {
+        let mut state = self.0.borrow_mut();
+        if let Some(previous) = state
+            .by_session_id
+            .insert(session_id.clone(), server_id.clone())
+            && previous != server_id
+        {
+            state.by_server_id.remove(&previous);
+        }
+        state.by_server_id.insert(server_id, Some(session_id));
+    }
+
+    fn remove_server_id(&self, server_id: &str) {
+        let mut state = self.0.borrow_mut();
+        if let Some(Some(session_id)) = state.by_server_id.remove(server_id)
+            && state
+                .by_session_id
+                .get(&session_id)
+                .is_some_and(|mapped| mapped.as_ref() == server_id)
+        {
+            state.by_session_id.remove(&session_id);
+        }
+    }
+
+    fn remove_session(&self, session_id: &acp_v2::SessionId) {
+        let mut state = self.0.borrow_mut();
+        if let Some(server_id) = state.by_session_id.remove(session_id) {
+            state.by_server_id.remove(&server_id);
+        }
+    }
+
+    fn resolve(&self, server_id: &str) -> Option<Option<acp_v2::SessionId>> {
+        self.0.borrow().by_server_id.get(server_id).cloned()
+    }
+}
+
 /// Holds state needed by foreground work dispatched from background handler closures.
 struct ClientContext {
     auth_status: std::rc::Weak<auth_status::ConnectionAuthStatus>,
@@ -323,6 +478,9 @@ struct ClientContext {
     /// A v1 agent may only send `subagent_update` after Zed advertises the `subagents`
     /// client capability. v2 includes subagents in every session.
     accepts_subagent_updates: bool,
+    mcp_server: Option<crate::AcpMcpServer>,
+    mcp_session_routes: McpSessionRoutes,
+    active_mcp_requests: ActiveMcpRequests,
 }
 
 fn dispatch_queue_closed_error() -> agent_client_protocol::Error {
@@ -386,6 +544,7 @@ impl ForegroundWorkItem for ClientDisconnectWork {
         context.request_elicitations.update(cx, |store, cx| {
             store.cancel_all(cx);
         });
+        context.active_mcp_requests.cancel_all();
         if self.acknowledgment.send(()).is_err() {
             log::debug!("ACP disconnect cleanup waiter was cancelled before acknowledgment");
         }
@@ -572,7 +731,6 @@ pub struct AcpSession {
     suppress_abort_err: bool,
     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
     config_options: Option<ConfigOptions>,
-    default_config_task: Option<Task<()>>,
     _release_subscription: Subscription,
 }
 
@@ -758,6 +916,16 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
                         responder,
                         handle_v2_create_elicitation,
                     );
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |request: acp_v2::MessageMcpRequest, responder, _connection| {
+                    enqueue_request(&dispatch_sender, request, responder, handle_v2_mcp_message);
                     Ok(())
                 }
             },
@@ -1007,7 +1175,6 @@ fn apply_subagent_update(
             suppress_abort_err: false,
             session_modes: None,
             config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
-            default_config_task: None,
             _release_subscription: release_subscription,
         },
     );
@@ -1145,6 +1312,102 @@ fn respond_result<T: JsonRpcResponse, P: Protocol>(
         }
         Err(err) => respond_err(responder, err),
     }
+}
+
+fn v1_mcp_error_to_v2(error: acp::McpError) -> acp_v2::McpError {
+    let mut converted = acp_v2::McpError::new(error.code, error.message);
+    converted.data = error.data;
+    converted.extra = error.extra;
+    converted
+}
+
+fn handle_mcp_message<Res, P>(
+    server_id: Arc<str>,
+    method: String,
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+    responder: Responder<Res, P>,
+    cx: &mut AsyncApp,
+    context: &ClientContext,
+    to_response: fn(McpOutcome) -> Res,
+) where
+    Res: JsonRpcResponse + Send + 'static,
+    P: Protocol + 'static,
+{
+    let Some((server, calling_session_id)) = context
+        .mcp_server
+        .as_ref()
+        .cloned()
+        .zip(context.mcp_session_routes.resolve(&server_id))
+    else {
+        respond_err(
+            responder,
+            agent_client_protocol::Error::new(
+                MCP_SERVER_UNAVAILABLE,
+                "MCP server is not available on this connection",
+            ),
+        );
+        return;
+    };
+
+    let cancellation = responder.cancellation();
+    if cancellation.is_cancelled() {
+        respond_err(responder, agent_client_protocol::Error::request_cancelled());
+        return;
+    }
+
+    let mcp_request = McpRequest { method, params };
+    let handler = server.handler.clone();
+    context.active_mcp_requests.spawn(cx, async move |cx| {
+        let result = cancellation
+            .run_until_cancelled(async {
+                let outcome = handler(mcp_request, calling_session_id, cx).await?;
+                Ok(to_response(outcome))
+            })
+            .await;
+        respond_result(responder, result);
+    });
+}
+
+fn handle_v1_mcp_message(
+    request: acp::MessageMcpRequest,
+    responder: agent_client_protocol::v1::Responder<acp::MessageMcpResponse>,
+    cx: &mut AsyncApp,
+    context: &ClientContext,
+) {
+    handle_mcp_message(
+        request.server_id.0,
+        request.method,
+        request.params,
+        responder,
+        cx,
+        context,
+        |outcome| match outcome {
+            McpOutcome::Result(value) => acp::MessageMcpResponse::success(value),
+            McpOutcome::Error(error) => acp::MessageMcpResponse::error(error),
+        },
+    );
+}
+
+fn handle_v2_mcp_message(
+    request: acp_v2::MessageMcpRequest,
+    responder: V2Responder<acp_v2::MessageMcpResponse>,
+    cx: &mut AsyncApp,
+    context: &ClientContext,
+) {
+    handle_mcp_message(
+        request.server_id.0,
+        request.method,
+        request.params,
+        responder,
+        cx,
+        context,
+        |outcome| match outcome {
+            McpOutcome::Result(value) => acp_v2::MessageMcpResponse::success(value),
+            McpOutcome::Error(error) => {
+                acp_v2::MessageMcpResponse::error(v1_mcp_error_to_v2(error))
+            }
+        },
+    );
 }
 
 fn handle_v2_request_permission(
@@ -1360,6 +1623,62 @@ fn handle_v2_complete_elicitation(
 }
 
 #[cfg(test)]
+struct TestMcpServer {
+    server: crate::AcpMcpServer,
+    hold_started: async_channel::Receiver<()>,
+    hold_dropped: async_channel::Receiver<()>,
+    _release_hold: async_channel::Sender<()>,
+}
+
+#[cfg(test)]
+fn test_mcp_server() -> TestMcpServer {
+    let (hold_started_tx, hold_started) = async_channel::unbounded();
+    let (hold_dropped_tx, hold_dropped) = async_channel::unbounded();
+    let (release_hold, release_hold_rx) = async_channel::unbounded();
+    let server = crate::AcpMcpServer {
+        name: "zed".into(),
+        server_id: "zed".into(),
+        handler: Rc::new(
+            move |request: McpRequest,
+                  calling_session_id: Option<acp_v2::SessionId>,
+                  cx: &mut AsyncApp| {
+                let hold_started_tx = hold_started_tx.clone();
+                let hold_dropped_tx = hold_dropped_tx.clone();
+                let release_hold_rx = release_hold_rx.clone();
+                cx.spawn(async move |_| match request.method.as_str() {
+                    "echo" => Ok(McpOutcome::Result(serde_json::json!({
+                        "ok": true,
+                        "sessionId": calling_session_id.map(|id| id.0.to_string()),
+                    }))),
+                    "inner_err" => Ok(McpOutcome::Error(
+                        acp::McpError::new(-32601, "missing")
+                            .data(serde_json::json!({ "detail": 1 })),
+                    )),
+                    "hold" => {
+                        let _drop_signal = util::defer(move || {
+                            hold_dropped_tx.try_send(()).ok();
+                        });
+                        hold_started_tx.send(()).await.ok();
+                        let _ = release_hold_rx.recv().await;
+                        Ok(McpOutcome::Result(serde_json::json!({ "released": true })))
+                    }
+                    other => Ok(McpOutcome::Error(acp::McpError::new(
+                        -32601,
+                        format!("unknown {other}"),
+                    ))),
+                })
+            },
+        ),
+    };
+    TestMcpServer {
+        server,
+        hold_started,
+        hold_dropped,
+        _release_hold: release_hold,
+    }
+}
+
+#[cfg(test)]
 fn set_acp_beta(enabled: bool, cx: &mut App) {
     use gpui::UpdateGlobal as _;
 
@@ -1546,6 +1865,7 @@ done
                         WeakEntity::new_invalid(),
                         None,
                         HashMap::default(),
+                        None,
                         &mut cx,
                     )
                     .await
@@ -1725,6 +2045,7 @@ done
                         WeakEntity::new_invalid(),
                         None,
                         HashMap::default(),
+                        None,
                         &mut cx,
                     )
                     .await

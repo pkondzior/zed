@@ -131,6 +131,10 @@ impl ModelPickerDelegate {
         self.selected_model.as_ref()
     }
 
+    pub fn models(&self) -> Option<&AgentModelList> {
+        self.models.as_ref()
+    }
+
     pub fn refresh_selected_model(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let selected_model = self.selector.selected_model(cx);
         // Replacing the task drops a refresh that is still waiting, so an older
